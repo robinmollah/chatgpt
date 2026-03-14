@@ -8,6 +8,8 @@ class AlertBase(BaseModel):
     symbol: Optional[str] = None
     condition: Optional[str] = None
     price: Optional[float] = None
+    description: Optional[str] = None
+    setup_id: Optional[int] = None
     is_active: Optional[bool] = True
 
 
