@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "autotrader"
     POSTGRES_PORT: int = 5432
     
+    # REDIS
+    REDIS_SERVER: str = "localhost"
+    REDIS_PORT: int = 6379
+    REDIS_TTL: int = 60  # Default 60 seconds
+    
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:
         return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
