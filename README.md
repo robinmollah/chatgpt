@@ -4,7 +4,8 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
 
 ## Prerequisites
 - Docker & Docker Compose
-- Python 3.11+
+- Python 3.12+
+- Poetry
 
 ## Getting Started
 
@@ -16,9 +17,7 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
 
 2.  **Set up the environment**:
     ```bash
-    python3 -m venv venv
-    source venv/bin/activate
-    pip install -r requirements.txt
+    poetry install
     ```
 
 3.  **Start the database**:
@@ -29,8 +28,7 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
 4.  **Run migrations**:
     ```bash
     export PYTHONPATH=src
-    alembic revision --autogenerate -m "Initial migration"
-    alembic upgrade head
+    poetry run alembic upgrade head
     ```
 
 5.  **Run the application**:
@@ -40,7 +38,7 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
     Or locally:
     ```bash
     export PYTHONPATH=src
-    uvicorn app.main:app --reload
+    poetry run uvicorn app.main:app --reload
     ```
 
 ## API Documentation
