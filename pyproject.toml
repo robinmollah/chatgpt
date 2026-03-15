@@ -26,7 +26,8 @@ dependencies = [
     "passlib[bcrypt] (>=1.7.4)",
     "ccxt (>=4.2.53)",
     "redis (>=7.3.0,<8.0.0)",
-    "hiredis (>=3.3.0,<4.0.0)"
+    "hiredis (>=3.3.0,<4.0.0)",
+    "sentry-sdk[fastapi] (>=1.40.6)"
 ]
 
 [dependency-groups]

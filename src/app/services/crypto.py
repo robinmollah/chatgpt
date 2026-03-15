@@ -1,5 +1,20 @@
 import json
-from typing import List, Optional
+import logging
+import socket
+from typing import Any, List, Optional
+
+# --- Fix 1: Docker IPv6 DNS Bug Fix for aiohttp / CCXT ---
+# This forces all DNS lookups to use IPv4, preventing aiohttp from hanging
+# when it asks the Docker DNS resolver for an IPv6 address.
+_orig_getaddrinfo = socket.getaddrinfo
+
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if family == 0:
+        family = socket.AF_INET
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+socket.getaddrinfo = _ipv4_getaddrinfo
+# --------------------------------------------------
 
 import ccxt.async_support as ccxt
 
@@ -9,40 +24,66 @@ from app.schemas.candle import Candle
 from app.schemas.order import Order
 from app.schemas.position import Position
 
+logger = logging.getLogger(__name__)
+
+
+def safe_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
+
 
 class CryptoService:
-    def __init__(self, exchange_id: str = "binance"):
+    def __init__(self, exchange_id: str = "binanceusdm"):
+        # We explicitly use binanceusdm to avoid mixed spot/margin/futures routing
         self.exchange_id = exchange_id
+        # Singleton instance for CCXT
+        self._exchange: Optional[ccxt.Exchange] = None
 
-    async def _get_authenticated_exchange(self):
+    async def _get_exchange(self) -> ccxt.Exchange:
+        # Returning a singleton instance is CRITICAL for enableRateLimit to work.
+        # If we create a new instance per request, CCXT resets its rate limiter bucket to 0!
+        if self._exchange is not None:
+            return self._exchange
+
         if not settings.BINANCE_API_KEY or not settings.BINANCE_API_SECRET:
+            logger.error("Missing BINANCE_API_KEY or BINANCE_API_SECRET in settings.")
             raise ValueError("Binance API Key and Secret are required for this action.")
 
         exchange_class = getattr(ccxt, self.exchange_id)
-        return exchange_class(
+        
+        self._exchange = exchange_class(
             {
                 "apiKey": settings.BINANCE_API_KEY,
                 "secret": settings.BINANCE_API_SECRET,
+                "enableRateLimit": True,  # Now this actually works across requests
+                "timeout": 30000,
                 "options": {
-                    "defaultType": "future",  # Ensure we are in futures mode
+                    "defaultType": "future",
+                    "adjustForTimeDifference": True,
+                    "recvWindow": 10000,
                 },
             }
         )
+        return self._exchange
+
+    async def close(self):
+        if self._exchange is not None:
+            await self._exchange.close()
+            self._exchange = None
 
     async def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Candle]:
         cache_key = f"candles:{self.exchange_id}:{symbol}:{timeframe}:{limit}"
 
-        # Try to get from cache
         cached_data = await redis_client.get(cache_key)
         if cached_data:
-            candles_raw = json.loads(cached_data)
-            return [Candle(**c) for c in candles_raw]
+            return [Candle(**c) for c in json.loads(cached_data)]
 
-        # If not in cache, fetch from exchange
-        exchange_class = getattr(ccxt, self.exchange_id)
-        exchange = exchange_class()
+        exchange = await self._get_exchange()
         try:
-            # Fetch OHLCV: [[timestamp, open, high, low, close, volume], ...]
             ohlcv = await exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
             candles = [
                 Candle(
@@ -55,78 +96,59 @@ class CryptoService:
                 )
                 for c in ohlcv
             ]
-
-            # Store in cache
             await redis_client.setex(cache_key, settings.REDIS_TTL, json.dumps([c.model_dump() for c in candles]))
-
             return candles
-        except Exception as e:
-            # Handle potential CCXT exceptions (e.g. invalid symbol, network error)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching OHLCV: {type(e).__name__}: {str(e)}")
             raise e
-        finally:
-            await exchange.close()
 
     async def get_open_orders(self, symbol: str) -> List[Order]:
-        """
-        Fetch open orders from Binance Futures.
-        """
         if not symbol:
             raise ValueError("Symbol is required to fetch open orders.")
 
-        exchange = await self._get_authenticated_exchange()
-
+        exchange = await self._get_exchange()
         try:
             open_orders_raw = await exchange.fetch_open_orders(symbol)
-            orders = [
+            return [
                 Order(
                     id=str(o["id"]),
                     symbol=str(o["symbol"]),
                     type=str(o["type"]),
                     side=str(o["side"]),
-                    price=float(o["price"]),
-                    amount=float(o["amount"]),
-                    filled=float(o["filled"]),
-                    remaining=float(o["remaining"]),
+                    price=safe_float(o.get("price")) or 0.0,
+                    amount=safe_float(o.get("amount")) or 0.0,
+                    filled=safe_float(o.get("filled")) or 0.0,
+                    remaining=safe_float(o.get("remaining")) or 0.0,
                     status=str(o["status"]),
                     timestamp=int(o["timestamp"]),
                 )
                 for o in open_orders_raw
             ]
-            return orders
-        except Exception as e:
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching open orders: {type(e).__name__}: {str(e)}")
             raise e
-        finally:
-            await exchange.close()
 
     async def get_positions(self, symbols: Optional[List[str]] = None) -> List[Position]:
-        """
-        Fetch current active futures positions from Binance.
-        """
-        exchange = await self._get_authenticated_exchange()
-
+        exchange = await self._get_exchange()
         try:
             positions_raw = await exchange.fetch_positions(symbols)
-            # Filter to show only active holding positions (contracts > 0 or < 0)
-            active_positions = [
+            return [
                 Position(
                     symbol=str(p["symbol"]),
                     contracts=float(p["contracts"]),
-                    entryPrice=float(p["entryPrice"]) if p.get("entryPrice") else None,
-                    markPrice=float(p["markPrice"]) if p.get("markPrice") else None,
-                    unrealizedPnl=float(p["unrealizedPnl"]) if p.get("unrealizedPnl") else None,
-                    leverage=float(p["leverage"]) if p.get("leverage") else None,
+                    entryPrice=safe_float(p.get("entryPrice")),
+                    markPrice=safe_float(p.get("markPrice")),
+                    unrealizedPnl=safe_float(p.get("unrealizedPnl")),
+                    leverage=safe_float(p.get("leverage")),
                     side=str(p["side"]),
-                    notional=float(p["notional"]) if p.get("notional") else None,
+                    notional=safe_float(p.get("notional")),
                     timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
                 )
                 for p in positions_raw
                 if float(p.get("contracts", 0)) != 0
             ]
-            return active_positions
-        except Exception as e:
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching positions: {type(e).__name__}: {str(e)}")
             raise e
-        finally:
-            await exchange.close()
-
 
 crypto_service = CryptoService()

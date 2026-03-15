@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     REDIS_PORT: int = 6379
     REDIS_TTL: int = 60  # Default 60 seconds
 
+    # BUGSINK / SENTRY
+    SENTRY_DSN: Optional[str] = None
+
     # OPENAI CODEX
     OPENAI_CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
     OPENAI_CODEX_AUTH_URL: str = "https://auth.openai.com/oauth/authorize"
@@ -35,7 +38,12 @@ class Settings(BaseSettings):
     def SQLALCHEMY_DATABASE_URI(self) -> str:
         return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
-    model_config = SettingsConfigDict(case_sensitive=True, env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(
+        case_sensitive=True, 
+        env_file=".env", 
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
 
 
 settings = Settings()

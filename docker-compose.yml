@@ -16,6 +16,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    command: >
+      sh -c "docker-entrypoint.sh postgres &
+      sleep 5;
+      psql -U postgres -c 'CREATE DATABASE bugsink;' || true;
+      wait"
 
   redis:
     image: redis:7-alpine
@@ -39,11 +44,37 @@ services:
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=autotrader
       - REDIS_SERVER=redis
+      - SENTRY_DSN=${SENTRY_DSN:-}
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
 
+  bugsink:
+    image: bugsink/bugsink:latest
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8080:8000"
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/bugsink
+      - SECRET_KEY=${BUGSINK_SECRET_KEY:-changeme}
+      - CREATE_SUPERUSER=${BUGSINK_CREATE_SUPERUSER:-admin:admin}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
 volumes:
   postgres_data:
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: 1200

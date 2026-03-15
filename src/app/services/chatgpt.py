@@ -48,6 +48,9 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         pass
 
 
+from app.core.logging import logger
+
+
 class OAuthManager:
     def __init__(self):
         self.client_id = settings.OPENAI_CODEX_CLIENT_ID
@@ -78,8 +81,8 @@ class OAuthManager:
 
         auth_url = f"{self.auth_url}?{'&'.join(f'{k}={v}' for k, v in params.items())}"
 
-        print("\n🌐 Opening browser for authentication...")
-        print(f"🔗 If it doesn't open automatically, please visit: {auth_url}\n")
+        logger.info("Opening browser for authentication...")
+        logger.info(f"If it doesn't open automatically, please visit: {auth_url}")
         webbrowser.open(auth_url)
 
         server = HTTPServer(("localhost", 1455), OAuthCallbackHandler)
@@ -344,13 +347,13 @@ async def main():
         )
 
         if response.error:
-            print(f"Error: {response.error}")
+            logger.error(f"Error: {response.error}")
         else:
             for item in response.content:
                 if item.type == "text":
                     print(item.text)
     except Exception as e:
-        print(f"Application error: {e}")
+        logger.exception(f"Application error: {e}")
 
 
 if __name__ == "__main__":
