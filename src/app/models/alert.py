@@ -1,6 +1,17 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, Text, ForeignKey
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.sql import func
+
 from app.db.base_class import Base
+
 
 class Alert(Base):
     id = Column(Integer, primary_key=True, index=True)

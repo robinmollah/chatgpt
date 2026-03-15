@@ -1,6 +1,8 @@
-from sqlalchemy import Column, Integer, String, Float, Text, ARRAY, DateTime
+from sqlalchemy import ARRAY, Column, DateTime, Float, Integer, String, Text
 from sqlalchemy.sql import func
+
 from app.db.base_class import Base
+
 
 class Setup(Base):
     id = Column(Integer, primary_key=True, index=True)

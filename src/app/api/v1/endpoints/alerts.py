@@ -1,17 +1,21 @@
 from typing import Any, List
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.db.session import SessionLocal
 from app.models.alert import Alert
-from app.schemas.alert import AlertCreate, AlertUpdate, Alert as AlertSchema
+from app.schemas.alert import Alert as AlertSchema
+from app.schemas.alert import AlertCreate, AlertUpdate
 
 router = APIRouter()
+
 
 async def get_db():
     async with SessionLocal() as session:
         yield session
+
 
 @router.get("/", response_model=List[AlertSchema])
 async def read_alerts(
@@ -26,6 +30,7 @@ async def read_alerts(
     alerts = result.scalars().all()
     return alerts
 
+
 @router.post("/", response_model=AlertSchema)
 async def create_alert(
     *,
@@ -36,15 +41,13 @@ async def create_alert(
     Create new alert.
     """
     alert = Alert(
-        symbol=alert_in.symbol,
-        condition=alert_in.condition,
-        price=alert_in.price,
-        is_active=alert_in.is_active
+        symbol=alert_in.symbol, condition=alert_in.condition, price=alert_in.price, is_active=alert_in.is_active
     )
     db.add(alert)
     await db.commit()
     await db.refresh(alert)
     return alert
+
 
 @router.get("/{id}", response_model=AlertSchema)
 async def read_alert_by_id(
@@ -60,6 +63,7 @@ async def read_alert_by_id(
         raise HTTPException(status_code=404, detail="Alert not found")
     return alert
 
+
 @router.patch("/{id}", response_model=AlertSchema)
 async def update_alert(
     *,
@@ -74,7 +78,7 @@ async def update_alert(
     alert = result.scalars().first()
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
-    
+
     update_data = alert_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(alert, field, value)
@@ -83,6 +87,7 @@ async def update_alert(
     await db.commit()
     await db.refresh(alert)
     return alert
+
 
 @router.delete("/{id}", response_model=AlertSchema)
 async def delete_alert(
@@ -97,7 +102,7 @@ async def delete_alert(
     alert = result.scalars().first()
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
-    
+
     await db.delete(alert)
     await db.commit()
     return alert

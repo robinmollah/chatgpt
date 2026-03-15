@@ -1,5 +1,7 @@
 from typing import List
+
 from pydantic import BaseModel
+
 
 class Candle(BaseModel):
     timestamp: int
@@ -8,6 +10,7 @@ class Candle(BaseModel):
     low: float
     close: float
     volume: float
+
 
 class CandleList(BaseModel):
     symbol: str

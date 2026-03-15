@@ -1,5 +1,6 @@
 from fastapi import APIRouter
-from app.api.v1.endpoints import candles, alerts, setups, orders, positions
+
+from app.api.v1.endpoints import alerts, candles, orders, positions, setups
 
 api_router = APIRouter()
 api_router.include_router(candles.router, prefix="/candles", tags=["candles"])
