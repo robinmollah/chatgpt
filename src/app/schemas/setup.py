@@ -1,33 +1,36 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 
 from pydantic import BaseModel, ConfigDict
 
 
 # Shared properties
 class SetupBase(BaseModel):
-    title: Optional[str] = None
-    bias: Optional[str] = None
-    entry_trigger: Optional[str] = None
-    entry_zone: Optional[List[float]] = None
-    stop_loss: Optional[float] = None
-    take_profit: Optional[float] = None
-    invalidation: Optional[str] = None
-    confluence: Optional[str] = None
-    risk: Optional[float] = None
+    symbol: Optional[str] = None
+    direction: Optional[str] = None
+    entry_type: Optional[str] = None
+    entry_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    take_profit_price: Optional[float] = None
+    position_size_type: Optional[str] = None
+    position_size_value: Optional[float] = None
+    valid_from: Optional[datetime] = None
+    valid_until: Optional[datetime] = None
+    confidence: Optional[int] = None
+    status: Optional[str] = None
+    strategy_version: Optional[str] = None
 
 
 # Properties to receive on setup creation
 class SetupCreate(SetupBase):
-    title: str
-    bias: str
-    entry_trigger: str
-    entry_zone: List[float]
-    stop_loss: float
-    take_profit: float
-    invalidation: str
-    confluence: str
-    risk: float
+    symbol: str
+    direction: str
+    entry_type: str
+    stop_loss_price: float
+    take_profit_price: float
+    position_size_type: str
+    position_size_value: float
+    status: str = "PENDING"
 
 
 # Properties to receive on setup update

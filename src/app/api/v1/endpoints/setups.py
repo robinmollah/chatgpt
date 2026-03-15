@@ -41,15 +41,19 @@ async def create_setup(
     Create new setup.
     """
     setup = Setup(
-        title=setup_in.title,
-        bias=setup_in.bias,
-        entry_trigger=setup_in.entry_trigger,
-        entry_zone=setup_in.entry_zone,
-        stop_loss=setup_in.stop_loss,
-        take_profit=setup_in.take_profit,
-        invalidation=setup_in.invalidation,
-        confluence=setup_in.confluence,
-        risk=setup_in.risk,
+        symbol=setup_in.symbol,
+        direction=setup_in.direction,
+        entry_type=setup_in.entry_type,
+        entry_price=setup_in.entry_price,
+        stop_loss_price=setup_in.stop_loss_price,
+        take_profit_price=setup_in.take_profit_price,
+        position_size_type=setup_in.position_size_type,
+        position_size_value=setup_in.position_size_value,
+        valid_from=setup_in.valid_from,
+        valid_until=setup_in.valid_until,
+        confidence=setup_in.confidence,
+        status=setup_in.status,
+        strategy_version=setup_in.strategy_version,
     )
     db.add(setup)
     await db.commit()
