@@ -132,21 +132,42 @@ class CryptoService:
         exchange = await self._get_exchange()
         try:
             positions_raw = await exchange.fetch_positions(symbols)
-            return [
-                Position(
-                    symbol=str(p["symbol"]),
-                    contracts=float(p["contracts"]),
-                    entryPrice=safe_float(p.get("entryPrice")),
-                    markPrice=safe_float(p.get("markPrice")),
-                    unrealizedPnl=safe_float(p.get("unrealizedPnl")),
-                    leverage=safe_float(p.get("leverage")),
-                    side=str(p["side"]),
-                    notional=safe_float(p.get("notional")),
-                    timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
-                )
-                for p in positions_raw
-                if float(p.get("contracts", 0)) != 0
-            ]
+            
+            # Binance's fetch_positions doesn't always return leverage. 
+            # We fetch it from the position risk endpoint.
+            risk_raw = []
+            try:
+                risk_raw = await exchange.fapiPrivateV2GetPositionRisk()
+            except Exception as e:
+                logger.warning(f"Could not fetch position risk for leverage: {e}")
+
+            # Create a lookup table for leverage by symbol
+            leverage_map = {
+                r.get("symbol"): safe_float(r.get("leverage"))
+                for r in risk_raw if r.get("symbol")
+            }
+
+            active_positions = []
+            for p in positions_raw:
+                if float(p.get("contracts", 0)) != 0:
+                    # Get raw symbol ID used by Binance (e.g. BTCUSDT) to match with risk endpoint
+                    market_id = p.get("info", {}).get("symbol")
+                    
+                    active_positions.append(
+                        Position(
+                            symbol=str(p["symbol"]),
+                            contracts=float(p["contracts"]),
+                            entryPrice=safe_float(p.get("entryPrice")),
+                            markPrice=safe_float(p.get("markPrice")),
+                            unrealizedPnl=safe_float(p.get("unrealizedPnl")),
+                            leverage=leverage_map.get(market_id) or safe_float(p.get("leverage")),
+                            liquidationPrice=safe_float(p.get("info", {}).get("liquidationPrice")),
+                            side=str(p["side"]),
+                            notional=safe_float(p.get("notional")),
+                            timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
+                        )
+                    )
+            return active_positions
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching positions: {type(e).__name__}: {str(e)}")
             raise e

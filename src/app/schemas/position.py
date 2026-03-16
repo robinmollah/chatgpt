@@ -10,6 +10,7 @@ class Position(BaseModel):
     markPrice: Optional[float] = None
     unrealizedPnl: Optional[float] = None
     leverage: Optional[float] = None
+    liquidationPrice: Optional[float] = None
     side: Optional[str] = None
     notional: Optional[float] = None
     timestamp: Optional[int] = None
