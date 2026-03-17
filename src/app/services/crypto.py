@@ -116,6 +116,7 @@ class CryptoService:
                     type=str(o["type"]),
                     side=str(o["side"]),
                     price=safe_float(o.get("price")) or 0.0,
+                    stopPrice=safe_float(o.get("stopPrice")),
                     amount=safe_float(o.get("amount")) or 0.0,
                     filled=safe_float(o.get("filled")) or 0.0,
                     remaining=safe_float(o.get("remaining")) or 0.0,
@@ -128,7 +129,7 @@ class CryptoService:
             logger.error(f"CCXT error fetching open orders: {type(e).__name__}: {str(e)}")
             raise e
 
-    async def get_positions(self, symbols: Optional[List[str]] = None) -> List[Position]:
+    async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
         try:
             positions_raw = await exchange.fetch_positions(symbols)
@@ -153,20 +154,28 @@ class CryptoService:
                     # Get raw symbol ID used by Binance (e.g. BTCUSDT) to match with risk endpoint
                     market_id = p.get("info", {}).get("symbol")
                     
-                    active_positions.append(
-                        Position(
-                            symbol=str(p["symbol"]),
-                            contracts=float(p["contracts"]),
-                            entryPrice=safe_float(p.get("entryPrice")),
-                            markPrice=safe_float(p.get("markPrice")),
-                            unrealizedPnl=safe_float(p.get("unrealizedPnl")),
-                            leverage=leverage_map.get(market_id) or safe_float(p.get("leverage")),
-                            liquidationPrice=safe_float(p.get("info", {}).get("liquidationPrice")),
-                            side=str(p["side"]),
-                            notional=safe_float(p.get("notional")),
-                            timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
-                        )
+                    position = Position(
+                        symbol=str(p["symbol"]),
+                        contracts=float(p["contracts"]),
+                        entryPrice=safe_float(p.get("entryPrice")),
+                        markPrice=safe_float(p.get("markPrice")),
+                        unrealizedPnl=safe_float(p.get("unrealizedPnl")),
+                        leverage=leverage_map.get(market_id) or safe_float(p.get("leverage")),
+                        liquidationPrice=safe_float(p.get("info", {}).get("liquidationPrice")),
+                        side=str(p["side"]),
+                        notional=safe_float(p.get("notional")),
+                        timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
                     )
+
+                    if include_orders:
+                        try:
+                            open_orders = await self.get_open_orders(position.symbol)
+                            # We return all open orders for this symbol to be safe
+                            position.orders = open_orders
+                        except Exception as e:
+                            logger.warning(f"Could not fetch open orders for {position.symbol}: {e}")
+
+                    active_positions.append(position)
             return active_positions
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching positions: {type(e).__name__}: {str(e)}")

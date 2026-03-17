@@ -11,12 +11,13 @@ router = APIRouter()
 @router.get("/", response_model=List[Position])
 async def get_active_positions(
     symbols: Optional[List[str]] = Query(None, description="Filter by symbols (e.g. BTC/USDT:USDT)"),
+    include_orders: bool = Query(False, description="If enabled, fetch stop loss and take profit orders and return"),
 ) -> Any:
     """
     Fetch active futures holding positions from Binance.
     """
     try:
-        positions = await crypto_service.get_positions(symbols)
+        positions = await crypto_service.get_positions(symbols, include_orders=include_orders)
         return positions
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

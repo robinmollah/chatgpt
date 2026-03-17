@@ -1,6 +1,8 @@
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import BaseModel
+
+from app.schemas.order import Order
 
 
 class Position(BaseModel):
@@ -14,3 +16,4 @@ class Position(BaseModel):
     side: Optional[str] = None
     notional: Optional[float] = None
     timestamp: Optional[int] = None
+    orders: Optional[List[Order]] = None

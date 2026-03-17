@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic import BaseModel
 
 
@@ -7,6 +9,7 @@ class Order(BaseModel):
     type: str
     side: str
     price: float
+    stopPrice: Optional[float] = None
     amount: float
     filled: float
     remaining: float
