@@ -129,6 +129,29 @@ class CryptoService:
             logger.error(f"CCXT error fetching open orders: {type(e).__name__}: {str(e)}")
             raise e
 
+    async def close_all_positions(self) -> List[str]:
+        exchange = await self._get_exchange()
+        closed_symbols = []
+        try:
+            positions = await self.get_positions()
+            for p in positions:
+                # CCXT uses 'buy' to close a 'short' and 'sell' to close a 'long'
+                side = "sell" if p.side.lower() == "long" else "buy"
+                try:
+                    await exchange.create_market_order(
+                        symbol=p.symbol,
+                        side=side,
+                        amount=abs(p.contracts),
+                        params={"reduceOnly": True}
+                    )
+                    closed_symbols.append(p.symbol)
+                except Exception as e:
+                    logger.error(f"Failed to close position for {p.symbol}: {e}")
+            return closed_symbols
+        except Exception as e:
+            logger.error(f"Error in close_all_positions: {e}")
+            raise e
+
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
         try:

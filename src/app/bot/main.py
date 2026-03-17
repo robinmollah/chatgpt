@@ -37,6 +37,7 @@ async def cmd_start(message: types.Message, **kwargs):
         "/positions - View active positions\n"
         "/balance - Check account balance\n"
         "/analyze <symbol> <timeframe> - Request AI analysis\n"
+        "/closeall - Emergency market close all positions\n"
     )
 
 @dp.message(Command("positions"))
@@ -130,6 +131,23 @@ async def cmd_analyze(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error during analysis: {e}")
         await status_msg.edit_text("⚠️ An error occurred during analysis.")
+
+@dp.message(Command("closeall"))
+@auth_required
+async def cmd_closeall(message: types.Message, **kwargs):
+    logger.info("Handling /closeall command")
+    status_msg = await message.answer("🚨 Initiating emergency market close for all active futures positions...")
+    
+    try:
+        closed = await crypto_service.close_all_positions()
+        if not closed:
+            await status_msg.edit_text("✅ No active positions found to close.")
+        else:
+            symbols = ", ".join(closed)
+            await status_msg.edit_text(f"🛑 *Emergency Close Successful!*\n\nPositions closed for: {symbols}")
+    except Exception as e:
+        logger.error(f"Error during closeall: {e}")
+        await status_msg.edit_text("⚠️ An error occurred while trying to close positions.")
 
 async def start_bot():
     global bot
