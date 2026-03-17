@@ -1,7 +1,7 @@
 import logging
 import asyncio
 
-from typing import Dict
+from typing import Dict, List, Set
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
@@ -9,13 +9,59 @@ from aiogram.filters import Command
 from app.core.config import settings
 from app.services.chatgpt import chatgpt_service
 from app.services.crypto import crypto_service
+from app.schemas.position import Position
 
 logger = logging.getLogger(__name__)
 
 bot: Bot | None = None
 dp = Dispatcher()
 report_tasks: Dict[str, asyncio.Task] = {}
+ws_monitor_task: asyncio.Task | None = None
 
+# Track previous state to compute diffs
+previous_positions_state: Dict[str, Position] = {}
+
+async def position_change_callback(new_positions: List[Position]):
+    """Called by the WebSocket loop when Binance pushes a position update."""
+    global previous_positions_state, bot
+    
+    if not bot or not settings.TELEGRAM_CHAT_IDS:
+        return
+
+    current_state = {p.symbol: p for p in new_positions}
+    current_symbols = set(current_state.keys())
+    previous_symbols = set(previous_positions_state.keys())
+
+    # Detect New Positions
+    new_symbols = current_symbols - previous_symbols
+    for symbol in new_symbols:
+        p = current_state[symbol]
+        emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
+        message = (
+            f"🚀 *NEW POSITION OPENED*\n\n"
+            f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
+            f"Entry: `{p.entryPrice}`\n"
+            f"Size: `{p.contracts}`"
+        )
+        for chat_id in settings.TELEGRAM_CHAT_IDS:
+            try:
+                await bot.send_message(chat_id, message)
+            except Exception as e:
+                logger.error(f"Failed to send new position alert to {chat_id}: {e}")
+
+    # Detect Closed Positions
+    closed_symbols = previous_symbols - current_symbols
+    for symbol in closed_symbols:
+        p = previous_positions_state[symbol]
+        message = f"🛑 *POSITION CLOSED*\n\n*Symbol:* {symbol}"
+        for chat_id in settings.TELEGRAM_CHAT_IDS:
+            try:
+                await bot.send_message(chat_id, message)
+            except Exception as e:
+                logger.error(f"Failed to send close position alert to {chat_id}: {e}")
+
+    # Update state
+    previous_positions_state = current_state
 
 def auth_required(func):
     """Decorator to restrict bot commands to the configured TELEGRAM_CHAT_IDS."""
@@ -283,12 +329,23 @@ async def cmd_closeall(message: types.Message, **kwargs):
 
 
 async def start_bot():
-    global bot
+    global bot, ws_monitor_task
     if not settings.TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is not set. Telegram bot will not start.")
         return
 
     try:
+        # Pre-seed the state so we don't alert on existing positions when starting
+        try:
+            initial_positions = await crypto_service.get_positions()
+            global previous_positions_state
+            previous_positions_state = {p.symbol: p for p in initial_positions}
+        except Exception as e:
+            logger.warning(f"Could not pre-seed positions state: {e}")
+
+        # Start the WebSocket watcher in the background
+        ws_monitor_task = asyncio.create_task(crypto_service.watch_positions_loop(position_change_callback))
+
         bot = Bot(token=settings.TELEGRAM_BOT_TOKEN, default=DefaultBotProperties(parse_mode="Markdown"))
         me = await bot.get_me()
         logger.info(f"Bot @{me.username} is starting long-polling...")
@@ -298,6 +355,10 @@ async def start_bot():
 
 
 async def stop_bot():
+    global ws_monitor_task
+    if ws_monitor_task:
+        ws_monitor_task.cancel()
+        
     if bot:
         logger.info("Stopping Telegram Bot...")
         await bot.session.close()

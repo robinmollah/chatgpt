@@ -17,6 +17,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 # --------------------------------------------------
 
 import ccxt.async_support as ccxt
+import ccxt.pro as ccxt_pro
 
 from app.core.config import settings
 from app.core.redis import redis_client
@@ -40,8 +41,10 @@ class CryptoService:
     def __init__(self, exchange_id: str = "binanceusdm"):
         # We explicitly use binanceusdm to avoid mixed spot/margin/futures routing
         self.exchange_id = exchange_id
-        # Singleton instance for CCXT
+        # Singleton instance for CCXT REST
         self._exchange: Optional[ccxt.Exchange] = None
+        # Singleton instance for CCXT WebSockets
+        self._pro_exchange: Optional[ccxt_pro.Exchange] = None
 
     async def _get_exchange(self) -> ccxt.Exchange:
         # Returning a singleton instance is CRITICAL for enableRateLimit to work.
@@ -70,10 +73,37 @@ class CryptoService:
         )
         return self._exchange
 
+    async def _get_pro_exchange(self) -> ccxt_pro.Exchange:
+        if self._pro_exchange is not None:
+            return self._pro_exchange
+
+        if not settings.BINANCE_API_KEY or not settings.BINANCE_API_SECRET:
+            logger.error("Missing BINANCE_API_KEY or BINANCE_API_SECRET in settings.")
+            raise ValueError("Binance API Key and Secret are required for this action.")
+
+        exchange_class = getattr(ccxt_pro, self.exchange_id)
+
+        self._pro_exchange = exchange_class(
+            {
+                "apiKey": settings.BINANCE_API_KEY,
+                "secret": settings.BINANCE_API_SECRET,
+                "enableRateLimit": True,
+                "timeout": 30000,
+                "options": {
+                    "defaultType": "future",
+                    "adjustForTimeDifference": True,
+                },
+            }
+        )
+        return self._pro_exchange
+
     async def close(self):
         if self._exchange is not None:
             await self._exchange.close()
             self._exchange = None
+        if self._pro_exchange is not None:
+            await self._pro_exchange.close()
+            self._pro_exchange = None
 
     async def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Candle]:
         cache_key = f"candles:{self.exchange_id}:{symbol}:{timeframe}:{limit}"
@@ -216,5 +246,61 @@ class CryptoService:
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching positions: {type(e).__name__}: {str(e)}")
             raise e
+
+    async def watch_positions_loop(self, callback_func):
+        """
+        Long-running background task that uses WebSockets to listen for position updates.
+        When an update is pushed from Binance, it yields the list of positions to the callback.
+        """
+        exchange = await self._get_pro_exchange()
+        import asyncio
+
+        while True:
+            try:
+                # This blocks until a new position update is received via WebSocket
+                positions_raw = await exchange.watch_positions()
+                
+                # Fetch risk endpoint to map leverages just like the REST version
+                risk_raw = []
+                try:
+                    risk_raw = await exchange.fapiPrivateV2GetPositionRisk()
+                except Exception as e:
+                    logger.warning(f"Could not fetch position risk for leverage in watcher: {e}")
+
+                leverage_map = {
+                    r.get("symbol"): safe_float(r.get("leverage"))
+                    for r in risk_raw if r.get("symbol")
+                }
+
+                active_positions = []
+                for p in positions_raw:
+                    if float(p.get("contracts", 0)) != 0:
+                        market_id = p.get("info", {}).get("symbol")
+                        position = Position(
+                            symbol=str(p["symbol"]),
+                            contracts=float(p["contracts"]),
+                            entryPrice=safe_float(p.get("entryPrice")),
+                            markPrice=safe_float(p.get("markPrice")),
+                            unrealizedPnl=safe_float(p.get("unrealizedPnl")),
+                            leverage=leverage_map.get(market_id) or safe_float(p.get("leverage")),
+                            liquidationPrice=safe_float(p.get("info", {}).get("liquidationPrice")),
+                            side=str(p["side"]),
+                            notional=safe_float(p.get("notional")),
+                            timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
+                        )
+                        active_positions.append(position)
+                        
+                # Call the provided callback with the updated list
+                if asyncio.iscoroutinefunction(callback_func):
+                    await callback_func(active_positions)
+                else:
+                    callback_func(active_positions)
+                    
+            except ccxt.NetworkError as e:
+                logger.warning(f"WebSocket NetworkError: {e}. Reconnecting in 5s...")
+                await asyncio.sleep(5)
+            except Exception as e:
+                logger.error(f"WebSocket Error: {type(e).__name__}: {str(e)}. Reconnecting in 5s...")
+                await asyncio.sleep(5)
 
 crypto_service = CryptoService()
