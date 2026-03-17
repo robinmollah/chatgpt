@@ -152,6 +152,19 @@ class CryptoService:
             logger.error(f"Error in close_all_positions: {e}")
             raise e
 
+    async def get_position_history(self, limit: int = 10) -> List[dict]:
+        exchange = await self._get_exchange()
+        try:
+            # Fetch income history filtered by REALIZED_PNL
+            income_history = await exchange.fapiPrivateGetIncome({
+                "incomeType": "REALIZED_PNL",
+                "limit": limit
+            })
+            return income_history
+        except Exception as e:
+            logger.error(f"Error fetching position history: {e}")
+            raise e
+
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
         try:
