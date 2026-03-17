@@ -1,5 +1,7 @@
 import logging
+import asyncio
 
+from typing import Dict
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
@@ -12,20 +14,62 @@ logger = logging.getLogger(__name__)
 
 bot: Bot | None = None
 dp = Dispatcher()
+report_tasks: Dict[str, asyncio.Task] = {}
+
 
 def auth_required(func):
     """Decorator to restrict bot commands to the configured TELEGRAM_CHAT_IDS."""
+
     async def wrapper(message: types.Message, *args, **kwargs):
         user_id = str(message.from_user.id)
         logger.info(f"Received message from {user_id}: {message.text or '[no text]'}")
-        
+
         if settings.TELEGRAM_CHAT_IDS and user_id not in settings.TELEGRAM_CHAT_IDS:
             logger.warning(f"Unauthorized access attempt from {user_id}. Allowed IDs: {settings.TELEGRAM_CHAT_IDS}")
             # Optional: send a message back so the user knows they are blocked
             # await message.answer("🚫 You are not authorized to use this bot.")
             return
         return await func(message, *args, **kwargs)
+
     return wrapper
+
+
+async def send_positions_report(chat_id: str, bot_instance: Bot):
+    """Fetches and sends the positions report to a specific chat."""
+    try:
+        positions = await crypto_service.get_positions(include_orders=True)
+        if not positions:
+            await bot_instance.send_message(chat_id, "📊 *Periodic Report:*\nNo active positions.")
+            return
+
+        # Sort positions by absolute unrealized PNL descending
+        positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
+
+        response_lines = ["📊 *Periodic Positions Report:*"]
+        for p in positions:
+            emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
+            pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
+            response_lines.append(
+                f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
+                f"Entry: {p.entryPrice}\n"
+                f"Mark: {p.markPrice}\n"
+                f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
+                f"Size: {p.contracts}\n"
+            )
+        await bot_instance.send_message(chat_id, "\n".join(response_lines))
+    except Exception as e:
+        logger.error(f"Error fetching periodic positions for {chat_id}: {e}")
+
+
+async def periodic_report_worker(chat_id: str, bot_instance: Bot, interval_minutes: float):
+    """Background task that sends the report at the specified interval."""
+    try:
+        while True:
+            await asyncio.sleep(interval_minutes * 60)
+            await send_positions_report(chat_id, bot_instance)
+    except asyncio.CancelledError:
+        logger.info(f"Periodic report task cancelled for chat {chat_id}")
+
 
 @dp.message(Command("start"))
 @auth_required
@@ -35,10 +79,48 @@ async def cmd_start(message: types.Message, **kwargs):
         "Welcome to the Autotrader Bot! 🚀\n\n"
         "Available commands:\n"
         "/positions - View active positions\n"
+        "/history <N> - View recent closed positions (default 10)\n"
         "/balance - Check account balance\n"
         "/analyze <symbol> <timeframe> - Request AI analysis\n"
+        "/report <minutes> - Register for periodic positions report (use 0 to stop)\n"
         "/closeall - Emergency market close all positions\n"
     )
+
+
+@dp.message(Command("report"))
+@auth_required
+async def cmd_report(message: types.Message, **kwargs):
+    logger.info("Handling /report command")
+    user_id = str(message.from_user.id)
+    args = message.text.split()[1:]
+
+    if not args:
+        await message.answer(
+            "Usage: `/report <minutes>`\nExample: `/report 30` to get a report every 30 minutes.\nUse `/report 0` to stop."
+        )
+        return
+
+    try:
+        minutes = float(args[0])
+    except ValueError:
+        await message.answer("⚠️ Please provide a valid number for minutes.")
+        return
+
+    # Cancel existing task if any
+    if user_id in report_tasks:
+        report_tasks[user_id].cancel()
+        del report_tasks[user_id]
+
+    if minutes <= 0:
+        await message.answer("✅ Periodic positions reporting has been stopped.")
+        return
+
+    # Start new task
+    task = asyncio.create_task(periodic_report_worker(user_id, bot, minutes))
+    report_tasks[user_id] = task
+
+    await message.answer(f"✅ Successfully registered! You will receive a positions report every {minutes} minutes.")
+
 
 @dp.message(Command("positions"))
 @auth_required
@@ -50,6 +132,9 @@ async def cmd_positions(message: types.Message, **kwargs):
             await message.answer("No active positions.")
             return
 
+        # Sort positions by absolute unrealized PNL descending
+        positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
+
         response_lines = ["📊 *Active Positions:*"]
         for p in positions:
             emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
@@ -58,13 +143,61 @@ async def cmd_positions(message: types.Message, **kwargs):
                 f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
                 f"Entry: {p.entryPrice}\n"
                 f"Mark: {p.markPrice}\n"
-                f"PNL: {p.unrealizedPnl} {pnl_emoji}\n"
+                f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
                 f"Size: {p.contracts}\n"
             )
         await message.answer("\n".join(response_lines))
     except Exception as e:
         logger.error(f"Error fetching positions: {e}")
         await message.answer("⚠️ Error fetching positions.")
+
+
+@dp.message(Command("history"))
+@auth_required
+async def cmd_history(message: types.Message, **kwargs):
+    logger.info("Handling /history command")
+    args = message.text.split()[1:]
+    limit = 10
+    if args:
+        try:
+            limit = int(args[0])
+            if limit > 50:
+                limit = 50
+        except ValueError:
+            pass
+
+    try:
+        history = await crypto_service.get_position_history(limit=limit)
+        if not history:
+            await message.answer("No recent position history found.")
+            return
+
+        response_lines = [f"📜 *Recent Closed Positions (Last {len(history)}):*"]
+        total_pnl = 0.0
+
+        from datetime import datetime
+
+        for trade in reversed(
+            history
+        ):  # Reverse to show newest at bottom if Binance returns oldest first, or just normal depending on sort
+            symbol = trade.get("symbol")
+            income = float(trade.get("income", 0))
+            asset = trade.get("asset", "USDT")
+            time_ms = int(trade.get("time", 0))
+            date_str = datetime.fromtimestamp(time_ms / 1000).strftime("%Y-%m-%d %H:%M")
+
+            total_pnl += income
+            emoji = "🟩" if income > 0 else ("🟥" if income < 0 else "⬜")
+            response_lines.append(f"{emoji} *{symbol}* : `{income:.3f} {asset}` ({date_str})")
+
+        summary_emoji = "🟩" if total_pnl > 0 else "🟥"
+        response_lines.append(f"\n*Total PNL (Displayed):* `{total_pnl:.3f} USDT` {summary_emoji}")
+
+        await message.answer("\n".join(response_lines))
+    except Exception as e:
+        logger.error(f"Error fetching history: {e}")
+        await message.answer("⚠️ Error fetching history.")
+
 
 @dp.message(Command("balance"))
 @auth_required
@@ -77,16 +210,14 @@ async def cmd_balance(message: types.Message, **kwargs):
         free = usdt_balance.get("free", 0)
         used = usdt_balance.get("used", 0)
         total = usdt_balance.get("total", 0)
-        
+
         await message.answer(
-            f"💰 *Wallet Balance (USDT)*\n\n"
-            f"Total: `{total:.2f}`\n"
-            f"Free: `{free:.2f}`\n"
-            f"Used: `{used:.2f}`"
+            f"💰 *Wallet Balance (USDT)*\n\nTotal: `{total:.2f}`\nFree: `{free:.2f}`\nUsed: `{used:.2f}`"
         )
     except Exception as e:
         logger.error(f"Error fetching balance: {e}")
         await message.answer("⚠️ Error fetching balance.")
+
 
 @dp.message(Command("analyze"))
 @auth_required
@@ -96,28 +227,28 @@ async def cmd_analyze(message: types.Message, **kwargs):
     if len(args) < 2:
         await message.answer("Usage: `/analyze <symbol> <timeframe>`\nExample: `/analyze BTC/USDT 1h`")
         return
-    
+
     symbol = args[0]
     timeframe = args[1]
-    
+
     status_msg = await message.answer(f"🔍 Analyzing {symbol} on {timeframe} timeframe... please wait.")
-    
+
     try:
         candles = await crypto_service.get_ohlcv(symbol, timeframe, limit=200)
-        
+
         # Simple formatting for AI
         data_summary = f"Recent 50 candles for {symbol} ({timeframe}):\n"
-        for c in candles[-5:]: # only send last 5 to not blow up prompt easily, or send all in compressed
+        for c in candles[-5:]:  # only send last 5 to not blow up prompt easily, or send all in compressed
             data_summary += f"T: {c.timestamp}, O: {c.open}, H: {c.high}, L: {c.low}, C: {c.close}, V: {c.volume}\n"
-        
+
         prompt = (
             f"Act as an expert crypto analyst. Analyze the following data for {symbol} "
             f"on the {timeframe} timeframe and provide a concise, actionable summary of the trend, "
             f"support/resistance levels, and a recommendation.\n\n{data_summary}"
         )
-        
+
         response = await chatgpt_service.get_completion(prompt=prompt, disable_history=True)
-        
+
         if response.error:
             await status_msg.edit_text(f"⚠️ Analysis failed: {response.error}")
         else:
@@ -125,19 +256,20 @@ async def cmd_analyze(message: types.Message, **kwargs):
             for item in response.content:
                 if item.type == "text":
                     analysis_text += item.text
-            
+
             await status_msg.edit_text(f"📈 *Analysis for {symbol} ({timeframe})*\n\n{analysis_text}")
-            
+
     except Exception as e:
         logger.error(f"Error during analysis: {e}")
         await status_msg.edit_text("⚠️ An error occurred during analysis.")
+
 
 @dp.message(Command("closeall"))
 @auth_required
 async def cmd_closeall(message: types.Message, **kwargs):
     logger.info("Handling /closeall command")
     status_msg = await message.answer("🚨 Initiating emergency market close for all active futures positions...")
-    
+
     try:
         closed = await crypto_service.close_all_positions()
         if not closed:
@@ -148,6 +280,7 @@ async def cmd_closeall(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error during closeall: {e}")
         await status_msg.edit_text("⚠️ An error occurred while trying to close positions.")
+
 
 async def start_bot():
     global bot
@@ -162,6 +295,7 @@ async def start_bot():
         await dp.start_polling(bot)
     except Exception as e:
         logger.error(f"Failed to start Telegram Bot: {e}")
+
 
 async def stop_bot():
     if bot:
