@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     REDIS_TTL: int = 60  # Default 60 seconds
 
     # BUGSINK / SENTRY
+    SENTRY_ENABLED: bool = False
     SENTRY_DSN: Optional[str] = None
 
     # OPENAI CODEX

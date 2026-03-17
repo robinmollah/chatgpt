@@ -44,6 +44,7 @@ services:
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=autotrader
       - REDIS_SERVER=redis
+      - SENTRY_ENABLED=${SENTRY_ENABLED:-False}
       - SENTRY_DSN=${SENTRY_DSN:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_IDS=${TELEGRAM_CHAT_IDS}

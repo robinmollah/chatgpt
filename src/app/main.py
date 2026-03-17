@@ -21,7 +21,7 @@ setup_logging()
 logger = logging.getLogger("autotrader.api")
 
 # Initialize Sentry/Bugsink
-if settings.SENTRY_DSN:
+if settings.SENTRY_ENABLED and settings.SENTRY_DSN:
     sentry_sdk.init(
         dsn=settings.SENTRY_DSN,
         integrations=[FastApiIntegration()],
@@ -70,7 +70,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     logger.error(f"HTTP error: {exc.status_code} - {exc.detail}")
 
     # Capture exception in Bugsink
-    if settings.SENTRY_DSN:
+    if settings.SENTRY_ENABLED and settings.SENTRY_DSN:
         sentry_sdk.capture_exception(exc)
 
     return JSONResponse(
@@ -85,7 +85,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     logger.error(traceback.format_exc())
 
     # Capture exception in Bugsink
-    if settings.SENTRY_DSN:
+    if settings.SENTRY_ENABLED and settings.SENTRY_DSN:
         sentry_sdk.capture_exception(exc)
 
     return JSONResponse(
