@@ -1,6 +1,8 @@
+import asyncio
 import logging
 import time
 import traceback
+from contextlib import asynccontextmanager
 
 import sentry_sdk
 from fastapi import FastAPI, Request
@@ -10,6 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 
 from app.api.v1.api import api_router
+from app.bot.main import start_bot, stop_bot
 from app.core.config import settings
 from app.core.logging import setup_logging
 
@@ -25,7 +28,17 @@ if settings.SENTRY_DSN:
         traces_sample_rate=1.0,
     )
 
-app = FastAPI(title=settings.PROJECT_NAME, openapi_url=f"{settings.API_V1_STR}/openapi.json")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    if settings.TELEGRAM_BOT_TOKEN:
+        asyncio.create_task(start_bot())
+    yield
+    # Shutdown
+    if settings.TELEGRAM_BOT_TOKEN:
+        await stop_bot()
+
+app = FastAPI(title=settings.PROJECT_NAME, openapi_url=f"{settings.API_V1_STR}/openapi.json", lifespan=lifespan)
 
 # Set all CORS enabled origins
 app.add_middleware(

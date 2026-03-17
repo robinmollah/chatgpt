@@ -45,6 +45,8 @@ services:
       - POSTGRES_DB=autotrader
       - REDIS_SERVER=redis
       - SENTRY_DSN=${SENTRY_DSN:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_IDS=${TELEGRAM_CHAT_IDS}
     depends_on:
       db:
         condition: service_healthy

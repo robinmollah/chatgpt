@@ -18,28 +18,42 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
 2.  **Set up the environment**:
     ```bash
     poetry install
+    cp .env.example .env
     ```
+    *Note: Fill in your credentials in the `.env` file.*
 
-3.  **Start the database**:
+3.  **Local Development Workflow**:
+    For fast development with hot-reloading, we use a hybrid approach where the database runs in Docker, but the app runs locally on your machine.
+    
+    First, ensure you have a `.env.local` file to override the Docker networking:
     ```bash
-    docker-compose up -d db
+    echo "POSTGRES_SERVER=localhost\nREDIS_SERVER=localhost" > .env.local
     ```
 
-4.  **Run migrations**:
+    Then, start the environment using the provided script:
+    ```bash
+    ./run_dev.sh
+    ```
+    This script will spin up Postgres and Redis in the background via Docker, and launch the FastAPI app locally with Uvicorn.
+
+4.  **Run migrations** (while local DB is running):
     ```bash
     export PYTHONPATH=src
     poetry run alembic upgrade head
     ```
 
-5.  **Run the application**:
+5.  **Production Deployment**:
+    To run the entire stack inside Docker (e.g., on a server):
     ```bash
-    docker-compose up -d app
+    docker-compose up -d --build
     ```
-    Or locally:
-    ```bash
-    export PYTHONPATH=src
-    poetry run uvicorn app.main:app --reload
-    ```
+
+## Telegram Bot Integration
+This project includes a built-in Telegram Bot for managing trades and requesting AI analysis. 
+To enable it:
+1. Add your bot token: `TELEGRAM_BOT_TOKEN=your_token` in `.env`.
+2. Restrict access to your account: `TELEGRAM_CHAT_IDS=12345678` (comma-separated list of allowed user IDs).
+The bot runs automatically as a background task within the FastAPI lifespan when the server starts.
 
 ## API Documentation
 - Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs)

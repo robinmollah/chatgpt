@@ -1,5 +1,6 @@
-from typing import Optional
+from typing import Any, List, Optional, Union
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,13 +35,26 @@ class Settings(BaseSettings):
     OPENAI_CODEX_API_URL: str = "https://chatgpt.com/backend-api/codex/responses"
     OPENAI_CODEX_DEFAULT_MODEL: str = "gpt-5.3-codex"
 
+    # TELEGRAM BOT
+    TELEGRAM_BOT_TOKEN: Optional[str] = None
+    TELEGRAM_CHAT_IDS: Union[List[str], str] = []
+
+    @field_validator("TELEGRAM_CHAT_IDS", mode="before")
+    @classmethod
+    def parse_chat_ids(cls, v: Any) -> List[str]:
+        if isinstance(v, str):
+            if not v.strip():
+                return []
+            return [x.strip() for x in v.split(",") if x.strip()]
+        return v or []
+
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:
         return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
     model_config = SettingsConfigDict(
         case_sensitive=True, 
-        env_file=".env", 
+        env_file=(".env.local", ".env"), 
         env_file_encoding="utf-8",
         extra="ignore"
     )
