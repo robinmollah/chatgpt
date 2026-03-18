@@ -1,9 +1,11 @@
 import asyncio
 import logging
+from datetime import datetime
 from typing import Dict, List
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 
 from app.core.config import settings
@@ -16,6 +18,7 @@ logger = logging.getLogger(__name__)
 bot: Bot | None = None
 dp = Dispatcher()
 report_tasks: Dict[str, asyncio.Task] = {}
+report_message_ids: Dict[str, int] = {}
 ws_monitor_task: asyncio.Task | None = None
 
 # Track previous state to compute diffs
@@ -104,39 +107,67 @@ def auth_required(func):
     return wrapper
 
 
-async def send_positions_report(chat_id: str, bot_instance: Bot):
-    """Fetches and sends the positions report to a specific chat."""
+async def send_positions_report(chat_id: str, bot_instance: Bot, message_id: int | None = None) -> int | None:
+    """Fetches and sends or updates the positions report to a specific chat."""
     try:
         positions = await crypto_service.get_positions(include_orders=True)
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         if not positions:
-            await bot_instance.send_message(chat_id, "📊 *Periodic Report:*\nNo active positions.")
-            return
+            text = f"📊 *Periodic Report:*\nNo active positions.\n\n_Last updated: {timestamp}_"
+        else:
+            # Sort positions by absolute unrealized PNL descending
+            positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
 
-        # Sort positions by absolute unrealized PNL descending
-        positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
+            response_lines = ["📊 *Periodic Positions Report:*"]
+            for p in positions:
+                emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
+                pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
+                response_lines.append(
+                    f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
+                    f"Entry: {p.entryPrice}\n"
+                    f"Mark: {p.markPrice}\n"
+                    f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
+                    f"Size: {p.contracts}\n"
+                )
+            response_lines.append(f"\n_Last updated: {timestamp}_")
+            text = "\n".join(response_lines)
 
-        response_lines = ["📊 *Periodic Positions Report:*"]
-        for p in positions:
-            emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
-            pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
-            response_lines.append(
-                f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
-                f"Entry: {p.entryPrice}\n"
-                f"Mark: {p.markPrice}\n"
-                f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
-                f"Size: {p.contracts}\n"
-            )
-        await bot_instance.send_message(chat_id, "\n".join(response_lines))
+        if message_id:
+            try:
+                await bot_instance.edit_message_text(text, chat_id=chat_id, message_id=message_id)
+                return message_id
+            except TelegramBadRequest as e:
+                # If message not modified, ignore it
+                if "message is not modified" in str(e).lower():
+                    return message_id
+                # If message deleted or too old, fallback to sending new message
+                logger.warning(f"Could not edit message {message_id} for {chat_id}: {e}")
+            except Exception as e:
+                logger.error(f"Unexpected error editing message {message_id} for {chat_id}: {e}")
+
+        # Send a new message if no message_id provided or editing failed
+        msg = await bot_instance.send_message(chat_id, text)
+        return msg.message_id
+
     except Exception as e:
         logger.error(f"Error fetching periodic positions for {chat_id}: {e}")
+        return None
 
 
 async def periodic_report_worker(chat_id: str, bot_instance: Bot, interval_minutes: float):
-    """Background task that sends the report at the specified interval."""
+    """Background task that sends and updates the report at the specified interval."""
     try:
+        # Initial report
+        global report_message_ids
+        msg_id = await send_positions_report(chat_id, bot_instance)
+        report_message_ids[chat_id] = msg_id
+
         while True:
             await asyncio.sleep(interval_minutes * 60)
-            await send_positions_report(chat_id, bot_instance)
+            msg_id = await send_positions_report(chat_id, bot_instance, message_id=report_message_ids.get(chat_id))
+            if msg_id:
+                report_message_ids[chat_id] = msg_id
     except asyncio.CancelledError:
         logger.info(f"Periodic report task cancelled for chat {chat_id}")
 
@@ -180,6 +211,8 @@ async def cmd_report(message: types.Message, **kwargs):
     if user_id in report_tasks:
         report_tasks[user_id].cancel()
         del report_tasks[user_id]
+        if user_id in report_message_ids:
+            del report_message_ids[user_id]
 
     if minutes <= 0:
         await message.answer("✅ Periodic positions reporting has been stopped.")
