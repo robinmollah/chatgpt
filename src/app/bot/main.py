@@ -185,7 +185,7 @@ async def cmd_start(message: types.Message, **kwargs):
         "/positions - View active positions\n"
         "/history <N> - View recent closed positions (default 10)\n"
         "/balance - Check account balance\n"
-        "/analyze <symbol> <timeframe> - Request AI analysis\n"
+        "/analyze <symbol> <timeframe> [limit] - Request AI analysis\n"
         "/chatgpt <prompt> - Chat with AI directly\n"
         "/report <minutes> - Register for periodic positions report (use 0 to stop)\n"
         "/closeall - Emergency market close all positions\n"
@@ -383,20 +383,28 @@ async def cmd_analyze(message: types.Message, **kwargs):
     logger.info("Handling /analyze command")
     args = message.text.split()[1:]
     if len(args) < 2:
-        await message.answer("Usage: `/analyze <symbol> <timeframe>`\nExample: `/analyze BTC/USDT 1h`")
+        await message.answer("Usage: `/analyze <symbol> <timeframe> [limit]`\nExample: `/analyze BTC/USDT 1h 50`")
         return
 
     symbol = args[0]
     timeframe = args[1]
+    limit = 50
+    if len(args) > 2:
+        try:
+            limit = int(args[2])
+            if limit > 200:
+                limit = 200  # Cap to avoid token issues
+        except ValueError:
+            pass
 
-    status_msg = await message.answer(f"🔍 Analyzing {symbol} on {timeframe} timeframe... please wait.")
+    status_msg = await message.answer(f"🔍 Analyzing {symbol} on {timeframe} timeframe ({limit} candles)... please wait.")
 
     try:
-        candles = await crypto_service.get_ohlcv(symbol, timeframe, limit=200)
+        candles = await crypto_service.get_ohlcv(symbol, timeframe, limit=limit)
 
         # Simple formatting for AI
-        data_summary = f"Recent 50 candles for {symbol} ({timeframe}):\n"
-        for c in candles[-5:]:  # only send last 5 to not blow up prompt easily, or send all in compressed
+        data_summary = f"Recent {len(candles)} candles for {symbol} ({timeframe}):\n"
+        for c in candles:
             data_summary += f"T: {c.timestamp}, O: {c.open}, H: {c.high}, L: {c.low}, C: {c.close}, V: {c.volume}\n"
 
         prompt = (
