@@ -249,12 +249,21 @@ class CryptoService:
         import asyncio
 
         consecutive_errors = 0
+        is_disconnected = False
 
         while True:
             try:
                 # This blocks until a new position update is received via WebSocket
                 positions_raw = await exchange.watch_positions()
                 consecutive_errors = 0  # Reset on success
+
+                if is_disconnected:
+                    is_disconnected = False
+                    message = "✅ WebSocket reconnected. Real-time monitoring resumed."
+                    if asyncio.iscoroutinefunction(callback_func):
+                        asyncio.create_task(callback_func(None, error=message))
+                    else:
+                        callback_func(None, error=message)
 
                 # Fetch risk endpoint to map leverages just like the REST version
                 risk_raw = []
@@ -292,27 +301,22 @@ class CryptoService:
             except ccxt.NetworkError as e:
                 consecutive_errors += 1
                 logger.warning(f"WebSocket NetworkError: {e}. Reconnecting in 5s... (Attempt {consecutive_errors})")
-                if consecutive_errors == 3:
+                if not is_disconnected:
+                    is_disconnected = True
+                    message = "⚠️ WebSocket connection lost. Automatic real-time monitoring is currently down."
                     if asyncio.iscoroutinefunction(callback_func):
-                        asyncio.create_task(
-                            callback_func(
-                                None,
-                                error="⚠️ WebSocket connection lost. Automatic real-time monitoring is currently down.",
-                            )
-                        )
+                        asyncio.create_task(callback_func(None, error=message))
                 await asyncio.sleep(5)
             except Exception as e:
                 consecutive_errors += 1
                 logger.error(
                     f"WebSocket Error: {type(e).__name__}: {str(e)}. Reconnecting in 5s... (Attempt {consecutive_errors})"
                 )
-                if consecutive_errors == 3:
+                if not is_disconnected:
+                    is_disconnected = True
+                    message = f"⚠️ Critical WebSocket error: {type(e).__name__}. Monitoring is down."
                     if asyncio.iscoroutinefunction(callback_func):
-                        asyncio.create_task(
-                            callback_func(
-                                None, error="⚠️ Critical WebSocket error. Automatic real-time monitoring is down."
-                            )
-                        )
+                        asyncio.create_task(callback_func(None, error=message))
                 await asyncio.sleep(5)
 
 
