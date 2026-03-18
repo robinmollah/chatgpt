@@ -9,6 +9,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 
 from app.core.config import settings
+from sqlalchemy import delete, select
+from app.db.session import SessionLocal
+from app.models.telegram_report import TelegramReport
 from app.schemas.position import Position
 from app.services.chatgpt import chatgpt_service
 from app.services.crypto import crypto_service
@@ -214,9 +217,23 @@ async def cmd_report(message: types.Message, **kwargs):
         if user_id in report_message_ids:
             del report_message_ids[user_id]
 
-    if minutes <= 0:
-        await message.answer("✅ Periodic positions reporting has been stopped.")
-        return
+    async with SessionLocal() as db:
+        if minutes <= 0:
+            # Delete from DB
+            await db.execute(delete(TelegramReport).where(TelegramReport.chat_id == user_id))
+            await db.commit()
+            await message.answer("✅ Periodic positions reporting has been stopped.")
+            return
+
+        # Upsert in DB
+        result = await db.execute(select(TelegramReport).where(TelegramReport.chat_id == user_id))
+        report = result.scalar_one_or_none()
+        if report:
+            report.interval_minutes = minutes
+        else:
+            report = TelegramReport(chat_id=user_id, interval_minutes=minutes)
+            db.add(report)
+        await db.commit()
 
     # Start new task
     task = asyncio.create_task(periodic_report_worker(user_id, bot, minutes))
@@ -404,6 +421,16 @@ async def start_bot():
         ws_monitor_task = asyncio.create_task(crypto_service.watch_positions_loop(position_change_callback))
 
         bot = Bot(token=settings.TELEGRAM_BOT_TOKEN, default=DefaultBotProperties(parse_mode="Markdown"))
+
+        # Resume periodic reports from DB
+        async with SessionLocal() as db:
+            result = await db.execute(select(TelegramReport))
+            active_reports = result.scalars().all()
+            for r in active_reports:
+                logger.info(f"Resuming periodic report for {r.chat_id} at {r.interval_minutes}m interval")
+                task = asyncio.create_task(periodic_report_worker(r.chat_id, bot, r.interval_minutes))
+                report_tasks[r.chat_id] = task
+
         me = await bot.get_me()
         logger.info(f"Bot @{me.username} is starting long-polling...")
         await dp.start_polling(bot)
