@@ -32,8 +32,9 @@ This document outlines the tasks and features required to integrate a Telegram B
 ## Planned Features
 
 ### 1. Real-Time Push Notifications
-- **Trade Updates:** Instant messages for order fills, stop-loss triggers, and take-profit executions.
+- **Trade Updates:** Instant messages for order fills, stop-loss triggers, and take-profit executions. Includes real-time PNL and price details.
 - **Alert Notifications:** Forward TradingView webhook alerts directly to your Telegram chat.
+- **Position Monitoring:** Automatic alerts for new and closed positions with PNL, leverage, and entry/exit price details.
 
 ### 2. Portfolio Monitoring
 - **On-Demand Summary:** Use `/positions` to see current PNL, entry prices, and margin usage with visual indicators (emojis).

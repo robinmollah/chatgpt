@@ -8,10 +8,12 @@ from typing import Any, List, Optional
 # when it asks the Docker DNS resolver for an IPv6 address.
 _orig_getaddrinfo = socket.getaddrinfo
 
+
 def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     if family == 0:
         family = socket.AF_INET
     return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
 
 socket.getaddrinfo = _ipv4_getaddrinfo
 # --------------------------------------------------
@@ -57,7 +59,7 @@ class CryptoService:
             raise ValueError("Binance API Key and Secret are required for this action.")
 
         exchange_class = getattr(ccxt, self.exchange_id)
-        
+
         self._exchange = exchange_class(
             {
                 "apiKey": settings.BINANCE_API_KEY,
@@ -169,10 +171,7 @@ class CryptoService:
                 side = "sell" if p.side.lower() == "long" else "buy"
                 try:
                     await exchange.create_market_order(
-                        symbol=p.symbol,
-                        side=side,
-                        amount=abs(p.contracts),
-                        params={"reduceOnly": True}
+                        symbol=p.symbol, side=side, amount=abs(p.contracts), params={"reduceOnly": True}
                     )
                     closed_symbols.append(p.symbol)
                 except Exception as e:
@@ -186,10 +185,7 @@ class CryptoService:
         exchange = await self._get_exchange()
         try:
             # Fetch income history filtered by REALIZED_PNL
-            income_history = await exchange.fapiPrivateGetIncome({
-                "incomeType": "REALIZED_PNL",
-                "limit": limit
-            })
+            income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": limit})
             return income_history
         except Exception as e:
             logger.error(f"Error fetching position history: {e}")
@@ -199,8 +195,8 @@ class CryptoService:
         exchange = await self._get_exchange()
         try:
             positions_raw = await exchange.fetch_positions(symbols)
-            
-            # Binance's fetch_positions doesn't always return leverage. 
+
+            # Binance's fetch_positions doesn't always return leverage.
             # We fetch it from the position risk endpoint.
             risk_raw = []
             try:
@@ -209,17 +205,14 @@ class CryptoService:
                 logger.warning(f"Could not fetch position risk for leverage: {e}")
 
             # Create a lookup table for leverage by symbol
-            leverage_map = {
-                r.get("symbol"): safe_float(r.get("leverage"))
-                for r in risk_raw if r.get("symbol")
-            }
+            leverage_map = {r.get("symbol"): safe_float(r.get("leverage")) for r in risk_raw if r.get("symbol")}
 
             active_positions = []
             for p in positions_raw:
                 if float(p.get("contracts", 0)) != 0:
                     # Get raw symbol ID used by Binance (e.g. BTCUSDT) to match with risk endpoint
                     market_id = p.get("info", {}).get("symbol")
-                    
+
                     position = Position(
                         symbol=str(p["symbol"]),
                         contracts=float(p["contracts"]),
@@ -255,11 +248,14 @@ class CryptoService:
         exchange = await self._get_pro_exchange()
         import asyncio
 
+        consecutive_errors = 0
+
         while True:
             try:
                 # This blocks until a new position update is received via WebSocket
                 positions_raw = await exchange.watch_positions()
-                
+                consecutive_errors = 0  # Reset on success
+
                 # Fetch risk endpoint to map leverages just like the REST version
                 risk_raw = []
                 try:
@@ -267,10 +263,7 @@ class CryptoService:
                 except Exception as e:
                     logger.warning(f"Could not fetch position risk for leverage in watcher: {e}")
 
-                leverage_map = {
-                    r.get("symbol"): safe_float(r.get("leverage"))
-                    for r in risk_raw if r.get("symbol")
-                }
+                leverage_map = {r.get("symbol"): safe_float(r.get("leverage")) for r in risk_raw if r.get("symbol")}
 
                 active_positions = []
                 for p in positions_raw:
@@ -289,18 +282,38 @@ class CryptoService:
                             timestamp=int(p["timestamp"]) if p.get("timestamp") else None,
                         )
                         active_positions.append(position)
-                        
-                # Call the provided callback with the updated list
+
+                # Schedule the callback without blocking the websocket loop
                 if asyncio.iscoroutinefunction(callback_func):
-                    await callback_func(active_positions)
+                    asyncio.create_task(callback_func(active_positions))
                 else:
                     callback_func(active_positions)
-                    
+
             except ccxt.NetworkError as e:
-                logger.warning(f"WebSocket NetworkError: {e}. Reconnecting in 5s...")
+                consecutive_errors += 1
+                logger.warning(f"WebSocket NetworkError: {e}. Reconnecting in 5s... (Attempt {consecutive_errors})")
+                if consecutive_errors == 3:
+                    if asyncio.iscoroutinefunction(callback_func):
+                        asyncio.create_task(
+                            callback_func(
+                                None,
+                                error="⚠️ WebSocket connection lost. Automatic real-time monitoring is currently down.",
+                            )
+                        )
                 await asyncio.sleep(5)
             except Exception as e:
-                logger.error(f"WebSocket Error: {type(e).__name__}: {str(e)}. Reconnecting in 5s...")
+                consecutive_errors += 1
+                logger.error(
+                    f"WebSocket Error: {type(e).__name__}: {str(e)}. Reconnecting in 5s... (Attempt {consecutive_errors})"
+                )
+                if consecutive_errors == 3:
+                    if asyncio.iscoroutinefunction(callback_func):
+                        asyncio.create_task(
+                            callback_func(
+                                None, error="⚠️ Critical WebSocket error. Automatic real-time monitoring is down."
+                            )
+                        )
                 await asyncio.sleep(5)
+
 
 crypto_service = CryptoService()

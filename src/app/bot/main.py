@@ -1,15 +1,15 @@
-import logging
 import asyncio
+import logging
+from typing import Dict, List
 
-from typing import Dict, List, Set
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
 
 from app.core.config import settings
+from app.schemas.position import Position
 from app.services.chatgpt import chatgpt_service
 from app.services.crypto import crypto_service
-from app.schemas.position import Position
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +21,23 @@ ws_monitor_task: asyncio.Task | None = None
 # Track previous state to compute diffs
 previous_positions_state: Dict[str, Position] = {}
 
-async def position_change_callback(new_positions: List[Position]):
-    """Called by the WebSocket loop when Binance pushes a position update."""
+
+async def position_change_callback(new_positions: List[Position] | None, error: str | None = None):
+    """Called by the WebSocket loop when Binance pushes a position update or throws an error."""
     global previous_positions_state, bot
-    
+
     if not bot or not settings.TELEGRAM_CHAT_IDS:
+        return
+
+    if error:
+        for chat_id in settings.TELEGRAM_CHAT_IDS:
+            try:
+                await bot.send_message(chat_id, error)
+            except Exception as e:
+                logger.error(f"Failed to send error alert to {chat_id}: {e}")
+        return
+
+    if new_positions is None:
         return
 
     current_state = {p.symbol: p for p in new_positions}
@@ -37,11 +49,14 @@ async def position_change_callback(new_positions: List[Position]):
     for symbol in new_symbols:
         p = current_state[symbol]
         emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
+        pnl_val = p.unrealizedPnl or 0
+        pnl_emoji = "🟩" if pnl_val >= 0 else "🟥"
         message = (
             f"🚀 *NEW POSITION OPENED*\n\n"
             f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
             f"Entry: `{p.entryPrice}`\n"
-            f"Size: `{p.contracts}`"
+            f"Size: `{p.contracts}`\n"
+            f"PNL: `{pnl_val:.3f}` {pnl_emoji}"
         )
         for chat_id in settings.TELEGRAM_CHAT_IDS:
             try:
@@ -53,7 +68,15 @@ async def position_change_callback(new_positions: List[Position]):
     closed_symbols = previous_symbols - current_symbols
     for symbol in closed_symbols:
         p = previous_positions_state[symbol]
-        message = f"🛑 *POSITION CLOSED*\n\n*Symbol:* {symbol}"
+        pnl_val = p.unrealizedPnl or 0
+        pnl_emoji = "🟩" if pnl_val >= 0 else "🟥"
+        message = (
+            f"🛑 *POSITION CLOSED*\n\n"
+            f"*{p.symbol}* ({p.leverage}x)\n"
+            f"Entry: `{p.entryPrice}`\n"
+            f"Exit (approx): `{p.markPrice}`\n"
+            f"PNL: `{pnl_val:.3f}` {pnl_emoji}"
+        )
         for chat_id in settings.TELEGRAM_CHAT_IDS:
             try:
                 await bot.send_message(chat_id, message)
@@ -62,6 +85,7 @@ async def position_change_callback(new_positions: List[Position]):
 
     # Update state
     previous_positions_state = current_state
+
 
 def auth_required(func):
     """Decorator to restrict bot commands to the configured TELEGRAM_CHAT_IDS."""
@@ -358,7 +382,7 @@ async def stop_bot():
     global ws_monitor_task
     if ws_monitor_task:
         ws_monitor_task.cancel()
-        
+
     if bot:
         logger.info("Stopping Telegram Bot...")
         await bot.session.close()
