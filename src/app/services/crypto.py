@@ -1,7 +1,7 @@
 import json
 import logging
 import socket
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 # --- Fix 1: Docker IPv6 DNS Bug Fix for aiohttp / CCXT ---
 # This forces all DNS lookups to use IPv4, preventing aiohttp from hanging

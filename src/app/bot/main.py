@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
