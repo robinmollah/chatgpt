@@ -93,6 +93,21 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
     previous_positions_state = current_state
 
 
+async def send_telegram_notification(message: str):
+    """Sends a raw message to all configured TELEGRAM_CHAT_IDS."""
+    global bot
+    if not bot or not settings.TELEGRAM_CHAT_IDS:
+        logger.warning("Bot not initialized or TELEGRAM_CHAT_IDS not configured.")
+        return
+
+    for chat_id in settings.TELEGRAM_CHAT_IDS:
+        try:
+            # Use default parse mode from bot initialization (Markdown)
+            await bot.send_message(chat_id, message)
+        except Exception as e:
+            logger.error(f"Failed to send manual notification to {chat_id}: {e}")
+
+
 def auth_required(func):
     """Decorator to restrict bot commands to the configured TELEGRAM_CHAT_IDS."""
 
