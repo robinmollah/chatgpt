@@ -202,6 +202,32 @@ class CryptoService:
             logger.error(f"Error fetching position history: {e}")
             raise e
 
+    async def get_daily_pnl(self, days: int = 7) -> Dict[str, float]:
+        """Fetch income history and group by day."""
+        exchange = await self._get_exchange()
+        try:
+            # Binance fapiPrivateGetIncome limit is 1000.
+            # We fetch enough records to cover the requested days.
+            income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": 1000})
+
+            daily_pnl = {}
+            from datetime import datetime
+
+            for trade in income_history:
+                time_ms = int(trade.get("time", 0))
+                date_str = datetime.fromtimestamp(time_ms / 1000).strftime("%Y-%m-%d")
+                income = float(trade.get("income", 0))
+
+                daily_pnl[date_str] = daily_pnl.get(date_str, 0.0) + income
+
+            # Sort by date descending and take top N days
+            sorted_dates = sorted(daily_pnl.keys(), reverse=True)[:days]
+            return {date: daily_pnl[date] for date in sorted_dates}
+
+        except Exception as e:
+            logger.error(f"Error fetching daily PNL: {e}")
+            raise e
+
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
         try:

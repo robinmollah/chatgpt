@@ -201,6 +201,7 @@ async def cmd_start(message: types.Message, **kwargs):
         "Available commands:\n"
         "/positions - View active positions\n"
         "/history <N> - View recent closed positions (default 10)\n"
+        "/pnl <days> - View daily PNL history (default 7)\n"
         "/balance - Check account balance\n"
         "/analyze <symbol> <timeframe> [limit] - Request AI analysis\n"
         "/chatgpt <prompt> - Chat with AI directly\n"
@@ -335,6 +336,44 @@ async def cmd_history(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error fetching history: {e}")
         await message.answer("⚠️ Error fetching history.")
+
+
+@dp.message(Command("pnl"))
+@auth_required
+async def cmd_pnl(message: types.Message, **kwargs):
+    logger.info("Handling /pnl command")
+    args = message.text.split()[1:]
+    days = 7
+    if args:
+        try:
+            days = int(args[0])
+            if days > 30:
+                days = 30
+        except ValueError:
+            pass
+
+    try:
+        daily_pnl = await crypto_service.get_daily_pnl(days=days)
+        if not daily_pnl:
+            await message.answer("No PNL history found.")
+            return
+
+        response_lines = [f"📅 *Daily PNL History (Last {len(daily_pnl)} days):*"]
+        total_pnl = 0.0
+
+        for date_str in sorted(daily_pnl.keys(), reverse=False):
+            pnl = daily_pnl[date_str]
+            total_pnl += pnl
+            emoji = "🟩" if pnl > 0 else ("🟥" if pnl < 0 else "⬜")
+            response_lines.append(f"{emoji} *{date_str}:* `{pnl:.3f} USDT`")
+
+        summary_emoji = "🟩" if total_pnl > 0 else "🟥"
+        response_lines.append(f"\n*Total Period PNL:* `{total_pnl:.3f} USDT` {summary_emoji}")
+
+        await message.answer("\n".join(response_lines))
+    except Exception as e:
+        logger.error(f"Error fetching daily PNL: {e}")
+        await message.answer("⚠️ Error fetching daily PNL.")
 
 
 @dp.message(Command("balance"))
