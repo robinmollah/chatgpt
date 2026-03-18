@@ -1,3 +1,4 @@
+import logging
 from typing import Any, List
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,6 +10,7 @@ from app.models.alert import Alert
 from app.schemas.alert import Alert as AlertSchema
 from app.schemas.alert import AlertCreate, AlertUpdate
 
+logger = logging.getLogger("autotrader.api")
 router = APIRouter()
 
 
@@ -26,9 +28,13 @@ async def read_alerts(
     """
     Retrieve alerts.
     """
-    result = await db.execute(select(Alert).offset(skip).limit(limit))
-    alerts = result.scalars().all()
-    return alerts
+    try:
+        result = await db.execute(select(Alert).offset(skip).limit(limit))
+        alerts = result.scalars().all()
+        return alerts
+    except Exception as e:
+        logger.error(f"Error reading alerts: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error reading alerts: {str(e)}")
 
 
 @router.post("/", response_model=AlertSchema)
@@ -40,13 +46,17 @@ async def create_alert(
     """
     Create new alert.
     """
-    alert = Alert(
-        symbol=alert_in.symbol, condition=alert_in.condition, price=alert_in.price, is_active=alert_in.is_active
-    )
-    db.add(alert)
-    await db.commit()
-    await db.refresh(alert)
-    return alert
+    try:
+        alert = Alert(
+            symbol=alert_in.symbol, condition=alert_in.condition, price=alert_in.price, is_active=alert_in.is_active
+        )
+        db.add(alert)
+        await db.commit()
+        await db.refresh(alert)
+        return alert
+    except Exception as e:
+        logger.error(f"Error creating alert: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error creating alert: {str(e)}")
 
 
 @router.get("/{id}", response_model=AlertSchema)
@@ -57,11 +67,17 @@ async def read_alert_by_id(
     """
     Get alert by ID.
     """
-    result = await db.execute(select(Alert).filter(Alert.id == id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
-    return alert
+    try:
+        result = await db.execute(select(Alert).filter(Alert.id == id))
+        alert = result.scalars().first()
+        if not alert:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return alert
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error reading alert {id}: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error reading alert: {str(e)}")
 
 
 @router.patch("/{id}", response_model=AlertSchema)
@@ -74,19 +90,25 @@ async def update_alert(
     """
     Update an alert.
     """
-    result = await db.execute(select(Alert).filter(Alert.id == id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    try:
+        result = await db.execute(select(Alert).filter(Alert.id == id))
+        alert = result.scalars().first()
+        if not alert:
+            raise HTTPException(status_code=404, detail="Alert not found")
 
-    update_data = alert_in.model_dump(exclude_unset=True)
-    for field, value in update_data.items():
-        setattr(alert, field, value)
+        update_data = alert_in.model_dump(exclude_unset=True)
+        for field, value in update_data.items():
+            setattr(alert, field, value)
 
-    db.add(alert)
-    await db.commit()
-    await db.refresh(alert)
-    return alert
+        db.add(alert)
+        await db.commit()
+        await db.refresh(alert)
+        return alert
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating alert {id}: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error updating alert: {str(e)}")
 
 
 @router.delete("/{id}", response_model=AlertSchema)
@@ -98,11 +120,17 @@ async def delete_alert(
     """
     Delete an alert.
     """
-    result = await db.execute(select(Alert).filter(Alert.id == id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    try:
+        result = await db.execute(select(Alert).filter(Alert.id == id))
+        alert = result.scalars().first()
+        if not alert:
+            raise HTTPException(status_code=404, detail="Alert not found")
 
-    await db.delete(alert)
-    await db.commit()
-    return alert
+        await db.delete(alert)
+        await db.commit()
+        return alert
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting alert {id}: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error deleting alert: {str(e)}")

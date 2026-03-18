@@ -1,3 +1,4 @@
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -5,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from app.schemas.candle import CandleList
 from app.services.crypto import crypto_service
 
+logger = logging.getLogger("autotrader.api")
 router = APIRouter()
 
 SUPPORTED_TIMEFRAMES = ["3m", "5m", "15m", "1h", "1d"]
@@ -29,4 +31,5 @@ async def get_candles(
         candles = await crypto_service.get_ohlcv(symbol, timeframe, limit=limit)
         return CandleList(symbol=symbol, timeframe=timeframe, candles=candles)
     except Exception as e:
+        logger.error(f"Error fetching candles for {symbol} ({timeframe}): {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Error fetching candles: {str(e)}")
