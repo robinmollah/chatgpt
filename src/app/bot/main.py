@@ -186,6 +186,7 @@ async def cmd_start(message: types.Message, **kwargs):
         "/history <N> - View recent closed positions (default 10)\n"
         "/balance - Check account balance\n"
         "/analyze <symbol> <timeframe> - Request AI analysis\n"
+        "/chatgpt <prompt> - Chat with AI directly\n"
         "/report <minutes> - Register for periodic positions report (use 0 to stop)\n"
         "/closeall - Emergency market close all positions\n"
     )
@@ -337,6 +338,43 @@ async def cmd_balance(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error fetching balance: {e}")
         await message.answer("⚠️ Error fetching balance.")
+
+
+@dp.message(Command("chatgpt"))
+@auth_required
+async def cmd_chatgpt(message: types.Message, **kwargs):
+    logger.info("Handling /chatgpt command")
+    prompt = message.text.replace("/chatgpt", "").strip()
+    if not prompt:
+        await message.answer("Usage: `/chatgpt <your prompt>`\nExample: `/chatgpt explain bitcoin`")
+        return
+
+    status_msg = await message.answer("🤖 ChatGPT is thinking...")
+
+    try:
+        response = await chatgpt_service.get_completion(prompt=prompt, disable_history=True)
+
+        if response.error:
+            await status_msg.edit_text(f"⚠️ ChatGPT Error: {response.error}")
+        else:
+            analysis_text = ""
+            for item in response.content:
+                if item.type == "text":
+                    analysis_text += item.text
+
+            if len(analysis_text) > 4096:
+                # Telegram has a 4096 character limit per message
+                for i in range(0, len(analysis_text), 4096):
+                    if i == 0:
+                        await status_msg.edit_text(analysis_text[i : i + 4096])
+                    else:
+                        await message.answer(analysis_text[i : i + 4096])
+            else:
+                await status_msg.edit_text(analysis_text)
+
+    except Exception as e:
+        logger.error(f"Error during ChatGPT completion: {e}")
+        await status_msg.edit_text("⚠️ An error occurred while communicating with ChatGPT.")
 
 
 @dp.message(Command("analyze"))
