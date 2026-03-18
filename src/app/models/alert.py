@@ -21,4 +21,6 @@ class Alert(Base):
     description = Column(Text, nullable=True)
     setup_id = Column(Integer, ForeignKey("setup.id"), nullable=True)
     is_active = Column(Boolean, default=True)
+    is_triggered = Column(Boolean, default=False)
+    triggered_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

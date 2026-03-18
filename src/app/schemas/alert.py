@@ -12,6 +12,8 @@ class AlertBase(BaseModel):
     description: Optional[str] = None
     setup_id: Optional[int] = None
     is_active: Optional[bool] = True
+    is_triggered: Optional[bool] = False
+    triggered_at: Optional[datetime] = None
 
 
 # Properties to receive on alert creation

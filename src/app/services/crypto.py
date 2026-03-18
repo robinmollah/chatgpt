@@ -107,7 +107,18 @@ class CryptoService:
             await self._pro_exchange.close()
             self._pro_exchange = None
 
+    async def get_tickers(self, symbols: Optional[List[str]] = None) -> Dict[str, float]:
+        """Fetch current market prices for the given symbols."""
+        exchange = await self._get_exchange()
+        try:
+            tickers = await exchange.fetch_tickers(symbols)
+            return {symbol: float(ticker["last"]) for symbol, ticker in tickers.items() if ticker.get("last")}
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching tickers: {type(e).__name__}: {str(e)}")
+            raise e
+
     async def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Candle]:
+
         cache_key = f"candles:{self.exchange_id}:{symbol}:{timeframe}:{limit}"
 
         cached_data = await redis_client.get(cache_key)

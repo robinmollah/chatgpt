@@ -8,6 +8,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 
+from app.bot.alert_worker import monitor_database_alerts
 from app.core.config import settings
 from sqlalchemy import delete, select
 from app.db.session import SessionLocal
@@ -23,6 +24,7 @@ dp = Dispatcher()
 report_tasks: Dict[str, asyncio.Task] = {}
 report_message_ids: Dict[str, int] = {}
 ws_monitor_task: asyncio.Task | None = None
+db_alert_monitor_task: asyncio.Task | None = None
 
 # Track previous state to compute diffs
 previous_positions_state: Dict[str, Position] = {}
@@ -464,7 +466,7 @@ async def cmd_closeall(message: types.Message, **kwargs):
 
 
 async def start_bot():
-    global bot, ws_monitor_task
+    global bot, ws_monitor_task, db_alert_monitor_task
     if not settings.TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is not set. Telegram bot will not start.")
         return
@@ -483,6 +485,9 @@ async def start_bot():
 
         bot = Bot(token=settings.TELEGRAM_BOT_TOKEN, default=DefaultBotProperties(parse_mode="Markdown"))
 
+        # Start DB alert monitoring in background
+        db_alert_monitor_task = asyncio.create_task(monitor_database_alerts(bot))
+
         # Resume periodic reports from DB
         async with SessionLocal() as db:
             result = await db.execute(select(TelegramReport))
@@ -500,9 +505,12 @@ async def start_bot():
 
 
 async def stop_bot():
-    global ws_monitor_task
+    global ws_monitor_task, db_alert_monitor_task
     if ws_monitor_task:
         ws_monitor_task.cancel()
+
+    if db_alert_monitor_task:
+        db_alert_monitor_task.cancel()
 
     if bot:
         logger.info("Stopping Telegram Bot...")
