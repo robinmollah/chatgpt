@@ -1,6 +1,7 @@
 import json
 import logging
 import socket
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 # --- Fix 1: Docker IPv6 DNS Bug Fix for aiohttp / CCXT ---
@@ -20,9 +21,12 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 import ccxt.async_support as ccxt
 import ccxt.pro as ccxt_pro
+from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.redis import redis_client
+from app.db.session import SessionLocal
+from app.models.daily_pnl_history import DailyPnlHistory
 from app.schemas.candle import Candle
 from app.schemas.order import Order
 from app.schemas.position import Position
@@ -73,6 +77,7 @@ class CryptoService:
                 },
             }
         )
+        self._exchange.set_sandbox_mode(settings.BINANCE_USE_TESTNET)
         return self._exchange
 
     async def _get_pro_exchange(self) -> ccxt_pro.Exchange:
@@ -97,6 +102,7 @@ class CryptoService:
                 },
             }
         )
+        self._pro_exchange.set_sandbox_mode(settings.BINANCE_USE_TESTNET)
         return self._pro_exchange
 
     async def close(self):
@@ -203,30 +209,72 @@ class CryptoService:
             raise e
 
     async def get_daily_pnl(self, days: int = 7) -> Dict[str, float]:
-        """Fetch income history and group by day."""
-        exchange = await self._get_exchange()
+        """Fetch today's PNL live from Binance and persist earlier daily history in the database."""
         try:
-            # Binance fapiPrivateGetIncome limit is 1000.
-            # We fetch enough records to cover the requested days.
-            income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": 1000})
+            binance_daily_pnl = await self._fetch_daily_pnl_from_binance()
+            await self.sync_historical_daily_pnl(binance_daily_pnl)
 
-            daily_pnl = {}
-            from datetime import datetime
+            today = datetime.now().date()
+            combined_daily_pnl: Dict[date, float] = {}
 
-            for trade in income_history:
-                time_ms = int(trade.get("time", 0))
-                date_str = datetime.fromtimestamp(time_ms / 1000).strftime("%Y-%m-%d")
-                income = float(trade.get("income", 0))
+            if today in binance_daily_pnl:
+                combined_daily_pnl[today] = binance_daily_pnl[today]
 
-                daily_pnl[date_str] = daily_pnl.get(date_str, 0.0) + income
+            historical_limit = max(days - len(combined_daily_pnl), 0)
+            if historical_limit > 0:
+                async with SessionLocal() as db:
+                    result = await db.execute(
+                        select(DailyPnlHistory)
+                        .order_by(DailyPnlHistory.day.desc())
+                        .limit(historical_limit)
+                    )
+                    for row in result.scalars():
+                        combined_daily_pnl[row.day] = row.pnl
 
-            # Sort by date descending and take top N days
-            sorted_dates = sorted(daily_pnl.keys(), reverse=True)[:days]
-            return {date: daily_pnl[date] for date in sorted_dates}
-
+            sorted_dates = sorted(combined_daily_pnl.keys(), reverse=True)[:days]
+            return {day.isoformat(): combined_daily_pnl[day] for day in sorted_dates}
         except Exception as e:
             logger.error(f"Error fetching daily PNL: {e}")
             raise e
+
+    async def _fetch_daily_pnl_from_binance(self) -> Dict[date, float]:
+        """Fetch realized PNL from Binance and aggregate it by local calendar day."""
+        exchange = await self._get_exchange()
+        income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": 1000})
+
+        daily_pnl: Dict[date, float] = {}
+        for trade in income_history:
+            time_ms = int(trade.get("time", 0))
+            trade_day = datetime.fromtimestamp(time_ms / 1000).date()
+            income = float(trade.get("income", 0))
+            daily_pnl[trade_day] = daily_pnl.get(trade_day, 0.0) + income
+
+        return daily_pnl
+
+    async def sync_historical_daily_pnl(self, binance_daily_pnl: Optional[Dict[date, float]] = None) -> None:
+        """Persist every daily PNL entry before today so historical data lives in the database."""
+        if binance_daily_pnl is None:
+            binance_daily_pnl = await self._fetch_daily_pnl_from_binance()
+
+        today = datetime.now().date()
+        historical_pnl = {day: pnl for day, pnl in binance_daily_pnl.items() if day < today}
+        if not historical_pnl:
+            return
+
+        async with SessionLocal() as db:
+            result = await db.execute(
+                select(DailyPnlHistory).where(DailyPnlHistory.day.in_(historical_pnl.keys()))
+            )
+            existing_rows = {row.day: row for row in result.scalars()}
+
+            for day, pnl in historical_pnl.items():
+                existing_row = existing_rows.get(day)
+                if existing_row:
+                    existing_row.pnl = pnl
+                else:
+                    db.add(DailyPnlHistory(day=day, pnl=pnl))
+
+            await db.commit()
 
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
@@ -276,6 +324,14 @@ class CryptoService:
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching positions: {type(e).__name__}: {str(e)}")
             raise e
+
+    async def get_active_position(self, symbol: str) -> Optional[Position]:
+        """Fetch a single active position by symbol, if it still exists on Binance."""
+        positions = await self.get_positions(symbols=[symbol])
+        for position in positions:
+            if position.symbol == symbol:
+                return position
+        return None
 
     async def watch_positions_loop(self, callback_func):
         """
@@ -347,7 +403,8 @@ class CryptoService:
             except Exception as e:
                 consecutive_errors += 1
                 logger.error(
-                    f"WebSocket Error: {type(e).__name__}: {str(e)}. Reconnecting in 5s... (Attempt {consecutive_errors})"
+                    f"WebSocket Error: {type(e).__name__}: {str(e)}. "
+                    f"Reconnecting in 5s... (Attempt {consecutive_errors})"
                 )
                 if not is_disconnected:
                     is_disconnected = True

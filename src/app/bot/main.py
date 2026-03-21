@@ -49,6 +49,7 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
         return
 
     current_state = {p.symbol: p for p in new_positions}
+    next_state = dict(current_state)
     current_symbols = set(current_state.keys())
     previous_symbols = set(previous_positions_state.keys())
 
@@ -76,6 +77,18 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
     closed_symbols = previous_symbols - current_symbols
     for symbol in closed_symbols:
         p = previous_positions_state[symbol]
+        try:
+            verified_position = await crypto_service.get_active_position(symbol)
+        except Exception as e:
+            logger.warning(f"Could not verify closed position for {symbol} via Binance REST API: {e}")
+            next_state[symbol] = p
+            continue
+
+        if verified_position is not None:
+            logger.info(f"Skipping close alert for {symbol}: Binance REST API still reports the position as open.")
+            next_state[symbol] = verified_position
+            continue
+
         pnl_val = p.unrealizedPnl or 0
         pnl_emoji = "🟩" if pnl_val >= 0 else "🟥"
         message = (
@@ -92,7 +105,7 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
                 logger.error(f"Failed to send close position alert to {chat_id}: {e}")
 
     # Update state
-    previous_positions_state = current_state
+    previous_positions_state = next_state
 
 
 async def send_telegram_notification(message: str):

@@ -36,6 +36,14 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
     ```
     This script will spin up Postgres and Redis in the background via Docker, and launch the FastAPI app locally with Uvicorn.
 
+    To run a separate Binance testnet backend locally, use:
+    ```bash
+    cp .env.testnet.example .env.testnet
+    # add your Binance Futures testnet API key/secret
+    ./run_testnet.sh
+    ```
+    This always starts on `http://127.0.0.1:8001` by default so it does not collide with the normal UI/backend pairing on port `8000`.
+
 4.  **Run migrations** (while local DB is running):
     ```bash
     export PYTHONPATH=src
@@ -47,6 +55,7 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
     ```bash
     docker-compose up -d --build
     ```
+    If you also want a Dockerized testnet backend on a dedicated port, start `app-testnet` and use port `8001`.
 
 ## Telegram Bot Integration
 This project includes a built-in Telegram Bot for managing trades and requesting AI analysis. 
@@ -58,6 +67,7 @@ The bot runs automatically as a background task within the FastAPI lifespan when
 ## API Documentation
 - Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs)
 - ReDoc: [http://localhost:8000/redoc](http://localhost:8000/redoc)
+- Testnet Swagger UI: [http://localhost:8001/docs](http://localhost:8001/docs)
 
 ## Testing
 ```bash

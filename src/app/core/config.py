@@ -7,10 +7,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Autotrader API"
     API_V1_STR: str = "/api/v1"
+    APP_HOST: str = "127.0.0.1"
+    APP_PORT: int = 8000
 
     # BINANCE
     BINANCE_API_KEY: Optional[str] = None
     BINANCE_API_SECRET: Optional[str] = None
+    BINANCE_USE_TESTNET: bool = False
 
     # POSTGRES
     POSTGRES_SERVER: str = "localhost"

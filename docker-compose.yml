@@ -54,6 +54,29 @@ services:
       redis:
         condition: service_healthy
 
+  app-testnet:
+    build: .
+    volumes:
+      - .:/app
+    ports:
+      - "8001:8000"
+    environment:
+      - POSTGRES_SERVER=db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=autotrader
+      - REDIS_SERVER=redis
+      - SENTRY_ENABLED=${SENTRY_ENABLED:-False}
+      - SENTRY_DSN=${SENTRY_DSN:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_IDS=${TELEGRAM_CHAT_IDS}
+      - BINANCE_USE_TESTNET=true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   bugsink:
     image: bugsink/bugsink:latest
     depends_on:
