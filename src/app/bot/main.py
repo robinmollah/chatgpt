@@ -1,16 +1,16 @@
 import asyncio
 import logging
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
+from sqlalchemy import delete, select
 
 from app.bot.alert_worker import monitor_database_alerts
 from app.core.config import settings
-from sqlalchemy import delete, select
 from app.db.session import SessionLocal
 from app.models.telegram_report import TelegramReport
 from app.schemas.position import Position
@@ -232,7 +232,9 @@ async def cmd_report(message: types.Message, **kwargs):
 
     if not args:
         await message.answer(
-            "Usage: `/report <minutes>`\nExample: `/report 30` to get a report every 30 minutes.\nUse `/report 0` to stop."
+            "Usage: `/report <minutes>`\n"
+            "Example: `/report 30` to get a report every 30 minutes.\n"
+            "Use `/report 0` to stop."
         )
         return
 
@@ -394,15 +396,13 @@ async def cmd_pnl(message: types.Message, **kwargs):
 async def cmd_balance(message: types.Message, **kwargs):
     logger.info("Handling /balance command")
     try:
-        exchange = await crypto_service._get_exchange()
-        balance = await exchange.fetch_balance()
-        usdt_balance = balance.get("USDT", {})
-        free = usdt_balance.get("free", 0)
-        used = usdt_balance.get("used", 0)
-        total = usdt_balance.get("total", 0)
+        balance = await crypto_service.get_balance("USDT")
 
         await message.answer(
-            f"💰 *Wallet Balance (USDT)*\n\nTotal: `{total:.2f}`\nFree: `{free:.2f}`\nUsed: `{used:.2f}`"
+            f"💰 *Wallet Balance ({balance.asset})*\n\n"
+            f"Total: `{balance.total:.2f}`\n"
+            f"Free: `{balance.free:.2f}`\n"
+            f"Used: `{balance.used:.2f}`"
         )
     except Exception as e:
         logger.error(f"Error fetching balance: {e}")
@@ -466,7 +466,9 @@ async def cmd_analyze(message: types.Message, **kwargs):
         except ValueError:
             pass
 
-    status_msg = await message.answer(f"🔍 Analyzing {symbol} on {timeframe} timeframe ({limit} candles)... please wait.")
+    status_msg = await message.answer(
+        f"🔍 Analyzing {symbol} on {timeframe} timeframe ({limit} candles)... please wait."
+    )
 
     try:
         candles = await crypto_service.get_ohlcv(symbol, timeframe, limit=limit)

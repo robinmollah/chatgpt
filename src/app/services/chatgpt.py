@@ -17,7 +17,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
@@ -70,7 +70,7 @@ class OAuthManager:
         params = {
             "client_id": self.client_id,
             "response_type": "code",
-            "scope": "openid+profile+email+offline_access",
+            "scope": "openid profile email offline_access",
             "redirect_uri": self.redirect_uri,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
@@ -79,13 +79,18 @@ class OAuthManager:
             "state": state,
         }
 
-        auth_url = f"{self.auth_url}?{'&'.join(f'{k}={v}' for k, v in params.items())}"
+        auth_url = f"{self.auth_url}?{urlencode(params)}"
 
         logger.info("Opening browser for authentication...")
         logger.info(f"If it doesn't open automatically, please visit: {auth_url}")
         webbrowser.open(auth_url)
 
-        server = HTTPServer(("localhost", 1455), OAuthCallbackHandler)
+        callback_address = (settings.OPENAI_CODEX_CALLBACK_BIND_HOST, settings.OPENAI_CODEX_CALLBACK_PORT)
+        logger.info(
+            f"Waiting for OAuth callback on http://{callback_address[0]}:{callback_address[1]}/auth/callback "
+            f"(redirect URI: {self.redirect_uri})"
+        )
+        server = HTTPServer(callback_address, OAuthCallbackHandler)
         server.auth_code = None
         server.received_state = None
 
@@ -226,6 +231,211 @@ class ChatGPTService:
         except Exception:
             return None
 
+    def _get_tools(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "name": "add_numbers",
+                "description": "Adds two numbers together and returns the sum.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "number", "description": "The first number."},
+                        "b": {"type": "number", "description": "The second number."},
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+            {
+                "type": "function",
+                "name": "send_telegram_message",
+                "description": "Sends a Telegram message to all configured chat IDs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {
+                            "type": "string",
+                            "description": "The message text to send to Telegram.",
+                        }
+                    },
+                    "required": ["message"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        ]
+
+    async def _call_function(self, name: str, args: Dict[str, Any]) -> Any:
+        if name == "add_numbers":
+            return self._add_numbers(args["a"], args["b"])
+        if name == "send_telegram_message":
+            return await self._send_telegram_message(args["message"])
+        raise ValueError(f"Unknown tool: {name}")
+
+    def _add_numbers(self, a: float, b: float) -> float:
+        return a + b
+
+    async def _send_telegram_message(self, message: str) -> Dict[str, Any]:
+        if not settings.TELEGRAM_BOT_TOKEN:
+            raise ValueError("TELEGRAM_BOT_TOKEN is not configured.")
+        if not settings.TELEGRAM_CHAT_IDS:
+            raise ValueError("TELEGRAM_CHAT_IDS is not configured.")
+
+        api_url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
+        sent_chat_ids: List[str] = []
+
+        async with httpx.AsyncClient() as client:
+            for chat_id in settings.TELEGRAM_CHAT_IDS:
+                response = await client.post(
+                    api_url,
+                    json={"chat_id": chat_id, "text": message},
+                    timeout=30.0,
+                )
+                response.raise_for_status()
+                sent_chat_ids.append(chat_id)
+
+        return {"status": "sent", "chat_ids": sent_chat_ids, "message": message}
+
+    async def _create_response(
+        self,
+        client: httpx.AsyncClient,
+        headers: Dict[str, str],
+        input_payload: List[Dict[str, Any]] | str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
+            "input": input_payload,
+            "instructions": "You are a helpful AI assistant. Use tools when needed to answer correctly.",
+            "store": False,
+            "stream": True,
+            "text": {"verbosity": "medium"},
+            "reasoning": {"effort": "medium", "summary": "concise"},
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        async with client.stream(
+            "POST",
+            settings.OPENAI_CODEX_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=60.0,
+        ) as resp:
+            if resp.status_code != 200:
+                error_text = await resp.aread()
+                raise ValueError(f"AI Error: {error_text.decode()}")
+
+            completed_response: Optional[Dict[str, Any]] = None
+            output_text_deltas: List[str] = []
+
+            async for line in resp.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+
+                try:
+                    data = json.loads(data_str)
+                except Exception:
+                    continue
+
+                msg_type = data.get("type")
+                if msg_type == "response.output_text.delta":
+                    output_text_deltas.append(data.get("delta", ""))
+                elif msg_type == "response.completed":
+                    completed_response = data.get("response", {})
+
+            if completed_response is None:
+                if output_text_deltas:
+                    return {"output_text": "".join(output_text_deltas), "output": []}
+                raise ValueError("AI Error: No completed response received from stream.")
+
+            if output_text_deltas and not completed_response.get("output_text"):
+                completed_response["output_text"] = "".join(output_text_deltas)
+
+            return completed_response
+
+    async def _extract_tool_outputs(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:
+        tool_outputs: List[Dict[str, Any]] = []
+        for item in response.get("output", []):
+            if item.get("type") != "function_call":
+                continue
+
+            args = json.loads(item.get("arguments", "{}"))
+            result = await self._call_function(item["name"], args)
+            tool_outputs.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": item["call_id"],
+                    "output": json.dumps({"result": result}),
+                }
+            )
+        return tool_outputs
+
+    def _build_tool_followup_input(
+        self, response: Dict[str, Any], tool_outputs: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        function_calls = [item for item in response.get("output", []) if item.get("type") == "function_call"]
+        return function_calls + tool_outputs
+
+    def _extract_text_from_response(self, response: Dict[str, Any]) -> str:
+        output_text = response.get("output_text")
+        if output_text:
+            return output_text
+
+        text_parts: List[str] = []
+        for item in response.get("output", []):
+            if item.get("type") != "message":
+                continue
+            for part in item.get("content", []):
+                if part.get("type") == "output_text":
+                    text_parts.append(part.get("text", ""))
+        return "".join(text_parts).strip()
+
+    def get_sample_tool_calling_request(self) -> Dict[str, Any]:
+        """
+        Sample Responses API payload for JSON-schema tool calling.
+
+        Based on OpenAI's current function/tool calling flow for the Responses API:
+        https://platform.openai.com/docs/guides/function-calling
+        """
+        return {
+            "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
+            "input": "What is 12.5 plus 7.3? Use the add_numbers tool.",
+            "tools": self._get_tools(),
+            "tool_choice": "auto",
+            "store": False,
+        }
+
+    def get_sample_tool_calling_followup(self) -> List[Dict[str, Any]]:
+        """
+        Sample follow-up input after your app executes the tool call.
+
+        If the model returns an output item like:
+        {
+          "type": "function_call",
+          "call_id": "call_123",
+          "name": "add_numbers",
+          "arguments": "{\"a\":12.5,\"b\":7.3}"
+        }
+
+        then your app executes the tool locally and sends the tool output back
+        with a `function_call_output` item tied to the same `call_id`.
+        """
+        return [
+            {
+                "type": "function_call_output",
+                "call_id": "call_123",
+                "output": json.dumps({"result": 19.8}),
+            }
+        ]
+
     async def get_completion(
         self,
         prompt: str,
@@ -266,64 +476,32 @@ class ChatGPTService:
             headers["Chatgpt-Account-Id"] = account_id
 
         async with httpx.AsyncClient() as client:
-            async with client.stream(
-                "POST",
-                settings.OPENAI_CODEX_API_URL,
-                headers=headers,
-                json={
-                    "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
-                    "input": input_messages,
-                    "instructions": "You are a helpful AI assistant.",
-                    "store": False,
-                    "stream": True,
-                    "text": {
-                        "verbosity": "medium",
-                    },
-                    "reasoning": {
-                        "effort": "medium",
-                        "summary": "concise",
-                    },
-                },
-                timeout=60.0,
-            ) as resp:
-                if resp.status_code != 200:
-                    error_text = await resp.aread()
-                    return ChatCompletionResponse(content=[], error=f"AI Error: {error_text.decode()}")
+            current_input: List[Dict[str, Any]] = input_messages
+            tools = self._get_tools()
 
-                full_content = ""
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
+            for _ in range(5):
+                response = await self._create_response(
+                    client,
+                    headers,
+                    current_input,
+                    tools=tools if current_input is input_messages else None,
+                )
+                tool_outputs = await self._extract_tool_outputs(response)
 
-                    data_str = line[6:].strip()
-                    if data_str == "[DONE]":
-                        break
+                if tool_outputs:
+                    current_input = self._build_tool_followup_input(response, tool_outputs)
+                    continue
 
-                    try:
-                        data = json.loads(data_str)
-                        msg_type = data.get("type")
-
-                        if msg_type == "response.output_text.delta":
-                            full_content += data.get("delta", "")
-                        elif msg_type == "response.completed":
-                            # Final check to see if we missed anything or want the full final text
-                            output = data.get("response", {}).get("output", [])
-                            for item in output:
-                                if item.get("type") == "message":
-                                    for part in item.get("content", []):
-                                        if part.get("type") == "output_text":
-                                            full_content = part.get("text", full_content)
-                    except Exception:
-                        continue
-
+                full_content = self._extract_text_from_response(response)
                 if not full_content:
-                    return ChatCompletionResponse(content=[], error="AI Error: No content received from stream.")
+                    return ChatCompletionResponse(content=[], error="AI Error: No content received from response.")
 
                 response_content = [ContentItem(type="text", text=full_content)]
                 messages.append(ChatMessage(role="assistant", content=response_content))
                 self._save_history(messages, disable_history)
-
                 return ChatCompletionResponse(content=response_content)
+
+            return ChatCompletionResponse(content=[], error="AI Error: Tool calling exceeded maximum iterations.")
 
 
 chatgpt_service = ChatGPTService()
@@ -335,10 +513,22 @@ async def main():
     parser.add_argument("-f", "--file", help="Path to file or image")
     parser.add_argument("-c", "--continue", action="store_true", dest="continue_session", help="Continue session")
     parser.add_argument("--no-history", action="store_true", help="Disable history")
+    parser.add_argument(
+        "--print-tool-example",
+        action="store_true",
+        help="Print a sample Responses API tool-calling request and follow-up payload.",
+    )
 
     args = parser.parse_args()
 
     try:
+        if args.print_tool_example:
+            print("# Sample tool-calling request")
+            print(json.dumps(chatgpt_service.get_sample_tool_calling_request(), indent=2))
+            print("\n# Sample follow-up tool output")
+            print(json.dumps(chatgpt_service.get_sample_tool_calling_followup(), indent=2))
+            return
+
         response = await chatgpt_service.get_completion(
             prompt=args.prompt,
             file_path=args.file,

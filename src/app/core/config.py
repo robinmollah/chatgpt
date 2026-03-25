@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     BINANCE_API_KEY: Optional[str] = None
     BINANCE_API_SECRET: Optional[str] = None
     BINANCE_USE_TESTNET: bool = False
+    BINANCE_REST_MIN_INTERVAL_MS: int = 500
+    BINANCE_SHORT_CACHE_TTL_MS: int = 1000
+    BINANCE_WS_RECONNECT_MIN_INTERVAL_MS: int = 5000
 
     # POSTGRES
     POSTGRES_SERVER: str = "localhost"
@@ -21,6 +24,7 @@ class Settings(BaseSettings):
     POSTGRES_PASSWORD: str = "postgres"
     POSTGRES_DB: str = "autotrader"
     POSTGRES_PORT: int = 5432
+    POSTGRES_SCHEMA: str = "public"
 
     # REDIS
     REDIS_SERVER: str = "localhost"
@@ -36,6 +40,8 @@ class Settings(BaseSettings):
     OPENAI_CODEX_AUTH_URL: str = "https://auth.openai.com/oauth/authorize"
     OPENAI_CODEX_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
     OPENAI_CODEX_REDIRECT_URI: str = "http://localhost:1455/auth/callback"
+    OPENAI_CODEX_CALLBACK_BIND_HOST: str = "127.0.0.1"
+    OPENAI_CODEX_CALLBACK_PORT: int = 1455
     OPENAI_CODEX_API_URL: str = "https://chatgpt.com/backend-api/codex/responses"
     OPENAI_CODEX_DEFAULT_MODEL: str = "gpt-5.3-codex"
 

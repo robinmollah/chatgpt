@@ -1,8 +1,11 @@
+import asyncio
+import copy
 import json
 import logging
 import socket
-from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+import time
+from datetime import date, datetime, timedelta
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 # --- Fix 1: Docker IPv6 DNS Bug Fix for aiohttp / CCXT ---
 # This forces all DNS lookups to use IPv4, preventing aiohttp from hanging
@@ -22,11 +25,13 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 import ccxt.async_support as ccxt
 import ccxt.pro as ccxt_pro
 from sqlalchemy import select
+from sqlalchemy.exc import ProgrammingError
 
 from app.core.config import settings
 from app.core.redis import redis_client
 from app.db.session import SessionLocal
 from app.models.daily_pnl_history import DailyPnlHistory
+from app.schemas.balance import Balance
 from app.schemas.candle import Candle
 from app.schemas.order import Order
 from app.schemas.position import Position
@@ -51,6 +56,64 @@ class CryptoService:
         self._exchange: Optional[ccxt.Exchange] = None
         # Singleton instance for CCXT WebSockets
         self._pro_exchange: Optional[ccxt_pro.Exchange] = None
+        self._rest_rate_limit_lock = asyncio.Lock()
+        self._last_rest_request_at = 0.0
+        self._response_cache: Dict[str, tuple[float, Any]] = {}
+
+    async def _throttle_rest_request(self) -> None:
+        min_interval = max(settings.BINANCE_REST_MIN_INTERVAL_MS, 0) / 1000
+        if min_interval <= 0:
+            return
+
+        async with self._rest_rate_limit_lock:
+            now = time.monotonic()
+            wait_seconds = (self._last_rest_request_at + min_interval) - now
+            if wait_seconds > 0:
+                await asyncio.sleep(wait_seconds)
+            self._last_rest_request_at = time.monotonic()
+
+    def _get_cached_value(self, cache_key: str, cache_ttl_ms: int) -> Any:
+        if cache_ttl_ms <= 0:
+            return None
+
+        cached_item = self._response_cache.get(cache_key)
+        if cached_item is None:
+            return None
+
+        cached_at, cached_value = cached_item
+        if (time.monotonic() - cached_at) * 1000 > cache_ttl_ms:
+            self._response_cache.pop(cache_key, None)
+            return None
+
+        return copy.deepcopy(cached_value)
+
+    def _set_cached_value(self, cache_key: str, value: Any, cache_ttl_ms: int) -> Any:
+        copied_value = copy.deepcopy(value)
+        if cache_ttl_ms > 0:
+            self._response_cache[cache_key] = (time.monotonic(), copied_value)
+        return copy.deepcopy(copied_value)
+
+    async def _rate_limited_rest_call(
+        self,
+        cache_key: str,
+        fetcher: Callable[[], Awaitable[Any]],
+        cache_ttl_ms: Optional[int] = None,
+    ) -> Any:
+        ttl_ms = settings.BINANCE_SHORT_CACHE_TTL_MS if cache_ttl_ms is None else cache_ttl_ms
+        cached_value = self._get_cached_value(cache_key, ttl_ms)
+        if cached_value is not None:
+            return cached_value
+
+        await self._throttle_rest_request()
+        result = await fetcher()
+        return self._set_cached_value(cache_key, result, ttl_ms)
+
+    def _is_missing_daily_pnl_table_error(self, error: Exception) -> bool:
+        if not isinstance(error, ProgrammingError):
+            return False
+
+        error_text = str(error).lower()
+        return "dailypnlhistory" in error_text and "does not exist" in error_text
 
     async def _get_exchange(self) -> ccxt.Exchange:
         # Returning a singleton instance is CRITICAL for enableRateLimit to work.
@@ -77,7 +140,7 @@ class CryptoService:
                 },
             }
         )
-        self._exchange.set_sandbox_mode(settings.BINANCE_USE_TESTNET)
+        self._configure_demo_trading(self._exchange)
         return self._exchange
 
     async def _get_pro_exchange(self) -> ccxt_pro.Exchange:
@@ -102,8 +165,18 @@ class CryptoService:
                 },
             }
         )
-        self._pro_exchange.set_sandbox_mode(settings.BINANCE_USE_TESTNET)
+        self._configure_demo_trading(self._pro_exchange)
         return self._pro_exchange
+
+    def _configure_demo_trading(self, exchange: ccxt.Exchange | ccxt_pro.Exchange) -> None:
+        if not settings.BINANCE_USE_TESTNET:
+            return
+
+        # Binance Futures now uses Demo Trading instead of the deprecated sandbox.
+        if hasattr(exchange, "enable_demo_trading"):
+            exchange.enable_demo_trading(True)
+        else:
+            exchange.set_sandbox_mode(True)
 
     async def close(self):
         if self._exchange is not None:
@@ -117,10 +190,32 @@ class CryptoService:
         """Fetch current market prices for the given symbols."""
         exchange = await self._get_exchange()
         try:
-            tickers = await exchange.fetch_tickers(symbols)
-            return {symbol: float(ticker["last"]) for symbol, ticker in tickers.items() if ticker.get("last")}
+            normalized_symbols = sorted(symbols or [])
+
+            async def fetch():
+                tickers = await exchange.fetch_tickers(symbols)
+                return {symbol: float(ticker["last"]) for symbol, ticker in tickers.items() if ticker.get("last")}
+
+            return await self._rate_limited_rest_call(f"tickers:{normalized_symbols}", fetch)
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching tickers: {type(e).__name__}: {str(e)}")
+            raise e
+
+    async def watch_live_prices(self, symbols: List[str]) -> Dict[str, float]:
+        """Watch live ticker updates for the requested symbols via WebSocket."""
+        if not symbols:
+            return {}
+
+        exchange = await self._get_pro_exchange()
+        try:
+            tickers = await exchange.watch_tickers(symbols)
+            return {
+                symbol: float(ticker["last"])
+                for symbol, ticker in tickers.items()
+                if ticker and ticker.get("last") is not None and symbol in symbols
+            }
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error watching live prices: {type(e).__name__}: {str(e)}")
             raise e
 
     async def get_ohlcv(self, symbol: str, timeframe: str = "1h", limit: int = 100) -> List[Candle]:
@@ -133,6 +228,7 @@ class CryptoService:
 
         exchange = await self._get_exchange()
         try:
+            await self._throttle_rest_request()
             ohlcv = await exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
             candles = [
                 Candle(
@@ -157,25 +253,46 @@ class CryptoService:
 
         exchange = await self._get_exchange()
         try:
-            open_orders_raw = await exchange.fetch_open_orders(symbol)
-            return [
-                Order(
-                    id=str(o["id"]),
-                    symbol=str(o["symbol"]),
-                    type=str(o["type"]),
-                    side=str(o["side"]),
-                    price=safe_float(o.get("price")) or 0.0,
-                    stopPrice=safe_float(o.get("stopPrice")),
-                    amount=safe_float(o.get("amount")) or 0.0,
-                    filled=safe_float(o.get("filled")) or 0.0,
-                    remaining=safe_float(o.get("remaining")) or 0.0,
-                    status=str(o["status"]),
-                    timestamp=int(o["timestamp"]),
-                )
-                for o in open_orders_raw
-            ]
+            async def fetch():
+                open_orders_raw = await exchange.fetch_open_orders(symbol)
+                return [
+                    Order(
+                        id=str(o["id"]),
+                        symbol=str(o["symbol"]),
+                        type=str(o["type"]),
+                        side=str(o["side"]),
+                        price=safe_float(o.get("price")) or 0.0,
+                        stopPrice=safe_float(o.get("stopPrice")),
+                        amount=safe_float(o.get("amount")) or 0.0,
+                        filled=safe_float(o.get("filled")) or 0.0,
+                        remaining=safe_float(o.get("remaining")) or 0.0,
+                        status=str(o["status"]),
+                        timestamp=int(o["timestamp"]),
+                    )
+                    for o in open_orders_raw
+                ]
+
+            return await self._rate_limited_rest_call(f"open_orders:{symbol}", fetch)
         except ccxt.BaseError as e:
             logger.error(f"CCXT error fetching open orders: {type(e).__name__}: {str(e)}")
+            raise e
+
+    async def get_balance(self, asset: str = "USDT") -> Balance:
+        exchange = await self._get_exchange()
+        try:
+            async def fetch():
+                balance = await exchange.fetch_balance()
+                asset_balance = balance.get(asset, {})
+                return Balance(
+                    asset=asset,
+                    free=safe_float(asset_balance.get("free")) or 0.0,
+                    used=safe_float(asset_balance.get("used")) or 0.0,
+                    total=safe_float(asset_balance.get("total")) or 0.0,
+                )
+
+            return await self._rate_limited_rest_call(f"balance:{asset}", fetch)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching balance for {asset}: {type(e).__name__}: {str(e)}")
             raise e
 
     async def close_all_positions(self) -> List[str]:
@@ -187,6 +304,7 @@ class CryptoService:
                 # CCXT uses 'buy' to close a 'short' and 'sell' to close a 'long'
                 side = "sell" if p.side.lower() == "long" else "buy"
                 try:
+                    await self._throttle_rest_request()
                     await exchange.create_market_order(
                         symbol=p.symbol, side=side, amount=abs(p.contracts), params={"reduceOnly": True}
                     )
@@ -201,9 +319,10 @@ class CryptoService:
     async def get_position_history(self, limit: int = 10) -> List[dict]:
         exchange = await self._get_exchange()
         try:
-            # Fetch income history filtered by REALIZED_PNL
-            income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": limit})
-            return income_history
+            async def fetch():
+                return await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": limit})
+
+            return await self._rate_limited_rest_call(f"position_history:{limit}", fetch)
         except Exception as e:
             logger.error(f"Error fetching position history: {e}")
             raise e
@@ -212,27 +331,53 @@ class CryptoService:
         """Fetch today's PNL live from Binance and persist earlier daily history in the database."""
         try:
             binance_daily_pnl = await self._fetch_daily_pnl_from_binance()
-            await self.sync_historical_daily_pnl(binance_daily_pnl)
-
             today = datetime.now().date()
+            start_day = today - timedelta(days=max(days - 1, 0))
+            try:
+                await self.sync_historical_daily_pnl(binance_daily_pnl)
+            except Exception as e:
+                if self._is_missing_daily_pnl_table_error(e):
+                    logger.warning(
+                        "Daily PNL history table is missing in the current schema. "
+                        "Falling back to live Binance-only daily PNL."
+                    )
+                    return {
+                        day.isoformat(): binance_daily_pnl.get(day, 0.0)
+                        for day in (start_day + timedelta(days=offset) for offset in range(days))
+                    }
+                raise
+
             combined_daily_pnl: Dict[date, float] = {}
 
-            if today in binance_daily_pnl:
-                combined_daily_pnl[today] = binance_daily_pnl[today]
+            combined_daily_pnl[today] = binance_daily_pnl.get(today, 0.0)
 
-            historical_limit = max(days - len(combined_daily_pnl), 0)
-            if historical_limit > 0:
+            try:
                 async with SessionLocal() as db:
                     result = await db.execute(
-                        select(DailyPnlHistory)
-                        .order_by(DailyPnlHistory.day.desc())
-                        .limit(historical_limit)
+                        select(DailyPnlHistory).where(
+                            DailyPnlHistory.day >= start_day,
+                            DailyPnlHistory.day < today,
+                        )
                     )
                     for row in result.scalars():
                         combined_daily_pnl[row.day] = row.pnl
+            except Exception as e:
+                if self._is_missing_daily_pnl_table_error(e):
+                    logger.warning(
+                        "Daily PNL history table is missing while reading history. "
+                        "Using live Binance-only daily PNL instead."
+                    )
+                    return {
+                        day.isoformat(): binance_daily_pnl.get(day, 0.0)
+                        for day in (start_day + timedelta(days=offset) for offset in range(days))
+                    }
+                raise
 
-            sorted_dates = sorted(combined_daily_pnl.keys(), reverse=True)[:days]
-            return {day.isoformat(): combined_daily_pnl[day] for day in sorted_dates}
+            for day in (start_day + timedelta(days=offset) for offset in range(days)):
+                combined_daily_pnl.setdefault(day, 0.0)
+
+            ordered_days = [start_day + timedelta(days=offset) for offset in range(days)]
+            return {day.isoformat(): combined_daily_pnl[day] for day in ordered_days}
         except Exception as e:
             logger.error(f"Error fetching daily PNL: {e}")
             raise e
@@ -240,7 +385,11 @@ class CryptoService:
     async def _fetch_daily_pnl_from_binance(self) -> Dict[date, float]:
         """Fetch realized PNL from Binance and aggregate it by local calendar day."""
         exchange = await self._get_exchange()
-        income_history = await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": 1000})
+        income_history = await self._rate_limited_rest_call(
+            "daily_pnl_income:1000",
+            lambda: exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": 1000}),
+            cache_ttl_ms=5000,
+        )
 
         daily_pnl: Dict[date, float] = {}
         for trade in income_history:
@@ -262,30 +411,45 @@ class CryptoService:
             return
 
         async with SessionLocal() as db:
-            result = await db.execute(
-                select(DailyPnlHistory).where(DailyPnlHistory.day.in_(historical_pnl.keys()))
-            )
-            existing_rows = {row.day: row for row in result.scalars()}
+            try:
+                result = await db.execute(
+                    select(DailyPnlHistory).where(DailyPnlHistory.day.in_(historical_pnl.keys()))
+                )
+                existing_rows = {row.day: row for row in result.scalars()}
 
-            for day, pnl in historical_pnl.items():
-                existing_row = existing_rows.get(day)
-                if existing_row:
-                    existing_row.pnl = pnl
-                else:
-                    db.add(DailyPnlHistory(day=day, pnl=pnl))
+                for day, pnl in historical_pnl.items():
+                    existing_row = existing_rows.get(day)
+                    if existing_row:
+                        existing_row.pnl = pnl
+                    else:
+                        db.add(DailyPnlHistory(day=day, pnl=pnl))
 
-            await db.commit()
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
 
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
         exchange = await self._get_exchange()
         try:
-            positions_raw = await exchange.fetch_positions(symbols)
+            normalized_symbols = sorted(symbols or [])
+
+            async def fetch_positions_raw():
+                return await exchange.fetch_positions(symbols)
+
+            positions_raw = await self._rate_limited_rest_call(
+                f"positions:{normalized_symbols}:{include_orders}",
+                fetch_positions_raw,
+            )
 
             # Binance's fetch_positions doesn't always return leverage.
             # We fetch it from the position risk endpoint.
             risk_raw = []
             try:
-                risk_raw = await exchange.fapiPrivateV2GetPositionRisk()
+                risk_raw = await self._rate_limited_rest_call(
+                    "position_risk",
+                    exchange.fapiPrivateV2GetPositionRisk,
+                )
             except Exception as e:
                 logger.warning(f"Could not fetch position risk for leverage: {e}")
 
@@ -339,8 +503,6 @@ class CryptoService:
         When an update is pushed from Binance, it yields the list of positions to the callback.
         """
         exchange = await self._get_pro_exchange()
-        import asyncio
-
         consecutive_errors = 0
         is_disconnected = False
 
@@ -393,25 +555,36 @@ class CryptoService:
 
             except ccxt.NetworkError as e:
                 consecutive_errors += 1
-                logger.warning(f"WebSocket NetworkError: {e}. Reconnecting in 5s... (Attempt {consecutive_errors})")
+                reconnect_delay = max(
+                    settings.BINANCE_WS_RECONNECT_MIN_INTERVAL_MS / 1000,
+                    min(60, 2 ** min(consecutive_errors - 1, 5)),
+                )
+                logger.warning(
+                    f"WebSocket NetworkError: {e}. Reconnecting in {reconnect_delay:.1f}s... "
+                    f"(Attempt {consecutive_errors})"
+                )
                 if not is_disconnected:
                     is_disconnected = True
                     message = "⚠️ WebSocket connection lost. Automatic real-time monitoring is currently down."
                     if asyncio.iscoroutinefunction(callback_func):
                         asyncio.create_task(callback_func(None, error=message))
-                await asyncio.sleep(5)
+                await asyncio.sleep(reconnect_delay)
             except Exception as e:
                 consecutive_errors += 1
+                reconnect_delay = max(
+                    settings.BINANCE_WS_RECONNECT_MIN_INTERVAL_MS / 1000,
+                    min(60, 2 ** min(consecutive_errors - 1, 5)),
+                )
                 logger.error(
                     f"WebSocket Error: {type(e).__name__}: {str(e)}. "
-                    f"Reconnecting in 5s... (Attempt {consecutive_errors})"
+                    f"Reconnecting in {reconnect_delay:.1f}s... (Attempt {consecutive_errors})"
                 )
                 if not is_disconnected:
                     is_disconnected = True
                     message = f"⚠️ Critical WebSocket error: {type(e).__name__}. Monitoring is down."
                     if asyncio.iscoroutinefunction(callback_func):
                         asyncio.create_task(callback_func(None, error=message))
-                await asyncio.sleep(5)
+                await asyncio.sleep(reconnect_delay)
 
 
 crypto_service = CryptoService()

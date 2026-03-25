@@ -43,6 +43,8 @@ FastAPI backend with Postgres, SQLAlchemy (Async), and Alembic.
     ./run_testnet.sh
     ```
     This always starts on `http://127.0.0.1:8001` by default so it does not collide with the normal UI/backend pairing on port `8000`.
+    It also creates and uses a separate PostgreSQL role and schema inside the same `autotrader` database, then runs Alembic migrations into that testnet schema automatically.
+    For Binance Futures, this launcher now uses CCXT Demo Trading mode rather than the deprecated Futures sandbox.
 
 4.  **Run migrations** (while local DB is running):
     ```bash

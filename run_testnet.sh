@@ -10,7 +10,7 @@ fi
 echo "Starting database and redis containers in the background..."
 docker compose up -d db redis
 
-echo "Starting local FastAPI server against Binance testnet..."
+echo "Starting local FastAPI server against Binance demo trading..."
 set -a
 . ./.env.testnet
 set +a
@@ -22,5 +22,8 @@ export SENTRY_DSN="${SENTRY_DSN:-http://0e2a5c9f95214f2c8bffc62ef46216c6@localho
 export APP_HOST="${APP_HOST:-127.0.0.1}"
 export APP_PORT="${APP_PORT:-8001}"
 export BINANCE_USE_TESTNET=true
+
+./scripts/ensure_testnet_db.sh
+poetry run alembic upgrade head
 
 poetry run uvicorn app.main:app --reload --host "$APP_HOST" --port "$APP_PORT"
