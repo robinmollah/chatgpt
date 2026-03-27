@@ -60,6 +60,27 @@ class CryptoService:
         self._last_rest_request_at = 0.0
         self._response_cache: Dict[str, tuple[float, Any]] = {}
 
+    async def _log_binance_call(
+        self,
+        channel: str,
+        operation: str,
+        fetcher: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        start = time.monotonic()
+        logger.info(f"[BINANCE][{channel}] call.start operation={operation}")
+        try:
+            result = await fetcher()
+            duration_ms = (time.monotonic() - start) * 1000
+            logger.info(f"[BINANCE][{channel}] call.success operation={operation} duration_ms={duration_ms:.2f}")
+            return result
+        except Exception as e:
+            duration_ms = (time.monotonic() - start) * 1000
+            logger.error(
+                f"[BINANCE][{channel}] call.error operation={operation} duration_ms={duration_ms:.2f} "
+                f"error_type={type(e).__name__} error={e}"
+            )
+            raise
+
     async def _throttle_rest_request(self) -> None:
         min_interval = max(settings.BINANCE_REST_MIN_INTERVAL_MS, 0) / 1000
         if min_interval <= 0:
@@ -98,14 +119,16 @@ class CryptoService:
         cache_key: str,
         fetcher: Callable[[], Awaitable[Any]],
         cache_ttl_ms: Optional[int] = None,
+        operation: Optional[str] = None,
     ) -> Any:
         ttl_ms = settings.BINANCE_SHORT_CACHE_TTL_MS if cache_ttl_ms is None else cache_ttl_ms
         cached_value = self._get_cached_value(cache_key, ttl_ms)
         if cached_value is not None:
+            logger.info(f"[BINANCE][REST] cache.hit operation={operation or cache_key}")
             return cached_value
 
         await self._throttle_rest_request()
-        result = await fetcher()
+        result = await self._log_binance_call("REST", operation or cache_key, fetcher)
         return self._set_cached_value(cache_key, result, ttl_ms)
 
     def _is_missing_daily_pnl_table_error(self, error: Exception) -> bool:
@@ -208,7 +231,11 @@ class CryptoService:
 
         exchange = await self._get_pro_exchange()
         try:
-            tickers = await exchange.watch_tickers(symbols)
+            tickers = await self._log_binance_call(
+                "WS",
+                f"watch_tickers symbols={sorted(symbols)}",
+                lambda: exchange.watch_tickers(symbols),
+            )
             return {
                 symbol: float(ticker["last"])
                 for symbol, ticker in tickers.items()
@@ -228,8 +255,15 @@ class CryptoService:
 
         exchange = await self._get_exchange()
         try:
-            await self._throttle_rest_request()
-            ohlcv = await exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
+            async def fetch():
+                return await exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
+
+            ohlcv = await self._rate_limited_rest_call(
+                cache_key,
+                fetch,
+                cache_ttl_ms=0,
+                operation=f"fetch_ohlcv symbol={symbol} timeframe={timeframe} limit={limit}",
+            )
             candles = [
                 Candle(
                     timestamp=int(c[0]),
@@ -295,6 +329,79 @@ class CryptoService:
             logger.error(f"CCXT error fetching balance for {asset}: {type(e).__name__}: {str(e)}")
             raise e
 
+    async def get_funding_rate(self, symbol: str) -> Dict[str, Any]:
+        if not symbol:
+            raise ValueError("Symbol is required to fetch funding rate.")
+
+        exchange = await self._get_exchange()
+        try:
+
+            async def fetch():
+                data = await exchange.fetch_funding_rate(symbol)
+                return {
+                    "symbol": str(data.get("symbol") or symbol),
+                    "fundingRate": safe_float(data.get("fundingRate")),
+                    "timestamp": data.get("timestamp"),
+                    "datetime": data.get("datetime"),
+                    "nextFundingTimestamp": data.get("nextFundingTimestamp"),
+                    "nextFundingDatetime": data.get("nextFundingDatetime"),
+                    "markPrice": safe_float(data.get("markPrice")),
+                    "indexPrice": safe_float(data.get("indexPrice")),
+                }
+
+            return await self._rate_limited_rest_call(f"funding_rate:{symbol}", fetch)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching funding rate for {symbol}: {type(e).__name__}: {str(e)}")
+            raise e
+
+    async def get_open_interest(self, symbol: str) -> Dict[str, Any]:
+        if not symbol:
+            raise ValueError("Symbol is required to fetch open interest.")
+
+        exchange = await self._get_exchange()
+        try:
+
+            async def fetch():
+                data = await exchange.fetch_open_interest(symbol)
+                return {
+                    "symbol": str(data.get("symbol") or symbol),
+                    "openInterestAmount": safe_float(data.get("openInterestAmount")),
+                    "openInterestValue": safe_float(data.get("openInterestValue")),
+                    "timestamp": data.get("timestamp"),
+                    "datetime": data.get("datetime"),
+                }
+
+            return await self._rate_limited_rest_call(f"open_interest:{symbol}", fetch)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching open interest for {symbol}: {type(e).__name__}: {str(e)}")
+            raise e
+
+    async def get_order_book(self, symbol: str, limit: int = 20) -> Dict[str, Any]:
+        if not symbol:
+            raise ValueError("Symbol is required to fetch order book.")
+
+        bounded_limit = max(5, min(100, int(limit)))
+        exchange = await self._get_exchange()
+        try:
+
+            async def fetch():
+                data = await exchange.fetch_order_book(symbol, limit=bounded_limit)
+                bids = [[float(price), float(amount)] for price, amount in data.get("bids", [])]
+                asks = [[float(price), float(amount)] for price, amount in data.get("asks", [])]
+                return {
+                    "symbol": symbol,
+                    "limit": bounded_limit,
+                    "timestamp": data.get("timestamp"),
+                    "datetime": data.get("datetime"),
+                    "bids": bids,
+                    "asks": asks,
+                }
+
+            return await self._rate_limited_rest_call(f"order_book:{symbol}:{bounded_limit}", fetch)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching order book for {symbol}: {type(e).__name__}: {str(e)}")
+            raise e
+
     async def close_all_positions(self) -> List[str]:
         exchange = await self._get_exchange()
         closed_symbols = []
@@ -305,8 +412,15 @@ class CryptoService:
                 side = "sell" if p.side.lower() == "long" else "buy"
                 try:
                     await self._throttle_rest_request()
-                    await exchange.create_market_order(
-                        symbol=p.symbol, side=side, amount=abs(p.contracts), params={"reduceOnly": True}
+                    await self._log_binance_call(
+                        "REST",
+                        f"create_market_order symbol={p.symbol} side={side} amount={abs(p.contracts)} reduceOnly=True",
+                        lambda: exchange.create_market_order(
+                            symbol=p.symbol,
+                            side=side,
+                            amount=abs(p.contracts),
+                            params={"reduceOnly": True},
+                        ),
                     )
                     closed_symbols.append(p.symbol)
                 except Exception as e:
@@ -509,7 +623,11 @@ class CryptoService:
         while True:
             try:
                 # This blocks until a new position update is received via WebSocket
-                positions_raw = await exchange.watch_positions()
+                positions_raw = await self._log_binance_call(
+                    "WS",
+                    "watch_positions",
+                    exchange.watch_positions,
+                )
                 consecutive_errors = 0  # Reset on success
 
                 if is_disconnected:
@@ -523,7 +641,11 @@ class CryptoService:
                 # Fetch risk endpoint to map leverages just like the REST version
                 risk_raw = []
                 try:
-                    risk_raw = await exchange.fapiPrivateV2GetPositionRisk()
+                    risk_raw = await self._log_binance_call(
+                        "REST",
+                        "fapiPrivateV2GetPositionRisk (watch loop)",
+                        exchange.fapiPrivateV2GetPositionRisk,
+                    )
                 except Exception as e:
                     logger.warning(f"Could not fetch position risk for leverage in watcher: {e}")
 
