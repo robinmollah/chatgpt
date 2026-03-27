@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     OPENAI_CODEX_REDIRECT_URI: str = "http://localhost:1455/auth/callback"
     OPENAI_CODEX_CALLBACK_BIND_HOST: str = "127.0.0.1"
     OPENAI_CODEX_CALLBACK_PORT: int = 1455
+    OPENAI_CODEX_CONFIG_DIR: str = "~/.chatgpt-cli"
+    OPENAI_CODEX_REDIS_AUTH_KEY: str = "autotrader:chatgpt:oauth"
     OPENAI_CODEX_API_URL: str = "https://chatgpt.com/backend-api/codex/responses"
     OPENAI_CODEX_DEFAULT_MODEL: str = "gpt-5.3-codex"
 

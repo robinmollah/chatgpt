@@ -13,20 +13,19 @@ import base64
 import hashlib
 import json
 import secrets
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
 from app.core.config import settings
+from app.core.logging import logger
+from app.core.redis import redis_client
 from app.schemas.chatgpt import ChatCompletionResponse, ChatMessage, ContentItem
-
-CONFIG_DIR = Path.home() / ".chatgpt-cli"
-CREDS_FILE = CONFIG_DIR / "auth.json"
-HISTORY_FILE = CONFIG_DIR / "history.json"
+from app.services.chatgpt_tools import execute_tool, get_tool_schemas
 
 
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
@@ -46,9 +45,6 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
-
-
-from app.core.logging import logger
 
 
 class OAuthManager:
@@ -96,8 +92,7 @@ class OAuthManager:
 
         # Wait for callback
         while not server.auth_code:
-            server.handle_request()
-            await asyncio.sleep(0.1)
+            await asyncio.to_thread(server.handle_request)
 
         if server.received_state != state:
             raise ValueError("Invalid OAuth state: CSRF protection triggered.")
@@ -134,16 +129,25 @@ class OAuthManager:
 
 class ChatGPTService:
     def __init__(self):
-        self.config_dir = CONFIG_DIR
-        self.creds_file = CREDS_FILE
-        self.history_file = HISTORY_FILE
+        self.config_dir = Path(settings.OPENAI_CODEX_CONFIG_DIR).expanduser()
+        self.creds_file = self.config_dir / "auth.json"
+        self._runtime_history: List[ChatMessage] = []
         self.oauth_manager = OAuthManager()
         self._ensure_config_dir()
 
     def _ensure_config_dir(self):
         self.config_dir.mkdir(parents=True, exist_ok=True)
 
-    def _load_auth(self) -> Dict[str, Any]:
+    async def _load_auth(self) -> Dict[str, Any]:
+        try:
+            redis_data = await redis_client.get(settings.OPENAI_CODEX_REDIS_AUTH_KEY)
+            if redis_data:
+                parsed = json.loads(redis_data)
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception as exc:
+            logger.warning(f"Failed to read ChatGPT OAuth credentials from Redis: {exc}")
+
         if self.creds_file.exists():
             try:
                 return json.loads(self.creds_file.read_text())
@@ -151,32 +155,60 @@ class ChatGPTService:
                 pass
         return {}
 
-    def _save_auth(self, auth: Dict[str, Any]):
+    async def _save_auth(self, auth: Dict[str, Any]):
+        try:
+            await redis_client.set(settings.OPENAI_CODEX_REDIS_AUTH_KEY, json.dumps(auth))
+        except Exception as exc:
+            logger.warning(f"Failed to write ChatGPT OAuth credentials to Redis: {exc}")
         self.creds_file.write_text(json.dumps(auth, indent=2))
 
+    def _is_access_token_valid(self, access_token: Optional[str], skew_seconds: int = 60) -> bool:
+        if not access_token:
+            return False
+        try:
+            payload_b64 = access_token.split(".")[1]
+            padding = "=" * (-len(payload_b64) % 4)
+            payload_json = base64.urlsafe_b64decode(payload_b64 + padding).decode()
+            payload = json.loads(payload_json)
+            exp = payload.get("exp")
+            if exp is None:
+                return True
+            return int(exp) > int(time.time()) + skew_seconds
+        except Exception:
+            # If token isn't a JWT or can't be decoded, avoid forcing OAuth re-login eagerly.
+            return True
+
     async def get_authenticated_client(self, auth: Dict[str, Any]) -> str:
-        if "openai-codex" not in auth:
+        oauth_data = auth.get("openai-codex")
+        if not oauth_data:
             creds = await self.oauth_manager.login()
             auth["openai-codex"] = {"type": "oauth", **creds}
-            self._save_auth(auth)
+            await self._save_auth(auth)
+            return creds["access_token"]
 
-        # Check if we need to refresh
-        # (For simplicity, we always refresh or handle 401, but here we'll just try to use it)
-        # In a real app, we'd check expiration.
+        access_token = oauth_data.get("access_token")
+        if self._is_access_token_valid(access_token):
+            return access_token
 
+        refresh_token = oauth_data.get("refresh_token")
+        if not refresh_token:
+            creds = await self.oauth_manager.login()
+            auth["openai-codex"] = {"type": "oauth", **creds}
+            await self._save_auth(auth)
+            return creds["access_token"]
+
+        # Refresh only when access token appears expired.
         try:
-            oauth = await self.oauth_manager.refresh_token(auth["openai-codex"]["refresh_token"])
+            oauth = await self.oauth_manager.refresh_token(refresh_token)
             auth["openai-codex"] = {"type": "oauth", **oauth}
-            self._save_auth(auth)
+            await self._save_auth(auth)
             return oauth["access_token"]
         except Exception as e:
-            if "openai-codex" in auth:
-                # If refresh fails, try re-login
-                creds = await self.oauth_manager.login()
-                auth["openai-codex"] = {"type": "oauth", **creds}
-                self._save_auth(auth)
-                return creds["access_token"]
-            raise e
+            logger.warning(f"Refresh token failed, falling back to full OAuth login: {e}")
+            creds = await self.oauth_manager.login()
+            auth["openai-codex"] = {"type": "oauth", **creds}
+            await self._save_auth(auth)
+            return creds["access_token"]
 
     def _prepare_user_content(self, prompt: str, file_path: Optional[str] = None) -> List[ContentItem]:
         content = []
@@ -205,19 +237,15 @@ class ChatGPTService:
         return content
 
     def _load_history(self, continue_session: bool, disable_history: bool) -> List[ChatMessage]:
-        if not disable_history and continue_session and self.history_file.exists():
-            try:
-                data = json.loads(self.history_file.read_text())
-                return [ChatMessage(**m) for m in data]
-            except Exception:
-                pass
+        if not disable_history and continue_session:
+            return [ChatMessage(**m.model_dump()) for m in self._runtime_history]
         return []
 
     def _save_history(self, messages: List[ChatMessage], disable_history: bool):
         if disable_history:
+            self._runtime_history = []
             return
-        data = [m.model_dump() for m in messages]
-        self.history_file.write_text(json.dumps(data, indent=2))
+        self._runtime_history = [ChatMessage(**m.model_dump()) for m in messages]
 
     def _extract_account_id(self, access_token: str) -> Optional[str]:
         try:
@@ -232,71 +260,13 @@ class ChatGPTService:
             return None
 
     def _get_tools(self) -> List[Dict[str, Any]]:
-        return [
-            {
-                "type": "function",
-                "name": "add_numbers",
-                "description": "Adds two numbers together and returns the sum.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "a": {"type": "number", "description": "The first number."},
-                        "b": {"type": "number", "description": "The second number."},
-                    },
-                    "required": ["a", "b"],
-                    "additionalProperties": False,
-                },
-                "strict": True,
-            },
-            {
-                "type": "function",
-                "name": "send_telegram_message",
-                "description": "Sends a Telegram message to all configured chat IDs.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "message": {
-                            "type": "string",
-                            "description": "The message text to send to Telegram.",
-                        }
-                    },
-                    "required": ["message"],
-                    "additionalProperties": False,
-                },
-                "strict": True,
-            },
-        ]
+        return get_tool_schemas()
 
     async def _call_function(self, name: str, args: Dict[str, Any]) -> Any:
-        if name == "add_numbers":
-            return self._add_numbers(args["a"], args["b"])
-        if name == "send_telegram_message":
-            return await self._send_telegram_message(args["message"])
-        raise ValueError(f"Unknown tool: {name}")
+        return await execute_tool(name, args)
 
-    def _add_numbers(self, a: float, b: float) -> float:
-        return a + b
-
-    async def _send_telegram_message(self, message: str) -> Dict[str, Any]:
-        if not settings.TELEGRAM_BOT_TOKEN:
-            raise ValueError("TELEGRAM_BOT_TOKEN is not configured.")
-        if not settings.TELEGRAM_CHAT_IDS:
-            raise ValueError("TELEGRAM_CHAT_IDS is not configured.")
-
-        api_url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
-        sent_chat_ids: List[str] = []
-
-        async with httpx.AsyncClient() as client:
-            for chat_id in settings.TELEGRAM_CHAT_IDS:
-                response = await client.post(
-                    api_url,
-                    json={"chat_id": chat_id, "text": message},
-                    timeout=30.0,
-                )
-                response.raise_for_status()
-                sent_chat_ids.append(chat_id)
-
-        return {"status": "sent", "chat_ids": sent_chat_ids, "message": message}
+    async def _manage_alerts(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return await execute_tool("manage_alerts", args)
 
     async def _create_response(
         self,
@@ -443,7 +413,7 @@ class ChatGPTService:
         continue_session: bool = False,
         disable_history: bool = False,
     ) -> ChatCompletionResponse:
-        auth = self._load_auth()
+        auth = await self._load_auth()
         access_token = await self.get_authenticated_client(auth)
         account_id = self._extract_account_id(access_token)
 
@@ -480,12 +450,7 @@ class ChatGPTService:
             tools = self._get_tools()
 
             for _ in range(5):
-                response = await self._create_response(
-                    client,
-                    headers,
-                    current_input,
-                    tools=tools if current_input is input_messages else None,
-                )
+                response = await self._create_response(client, headers, current_input, tools=tools)
                 tool_outputs = await self._extract_tool_outputs(response)
 
                 if tool_outputs:
