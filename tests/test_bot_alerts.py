@@ -1,5 +1,7 @@
-import pytest
 from unittest.mock import AsyncMock, patch
+
+import pytest
+
 from app.bot.main import position_change_callback
 from app.schemas.position import Position
 
@@ -32,7 +34,7 @@ async def test_position_change_callback_new_position():
         assert args[0] == "12345"
         assert "NEW POSITION OPENED" in args[1]
         assert "PNL: `10.500` 🟩" in args[1]
-        assert "Entry: `50000.0`" in args[1]
+        assert "Entry: `50000.00`" in args[1]
 
 @pytest.mark.asyncio
 async def test_position_change_callback_closed_position():
@@ -65,8 +67,8 @@ async def test_position_change_callback_closed_position():
         assert args[0] == "12345"
         assert "POSITION CLOSED" in args[1]
         assert "PNL: `200.000` 🟩" in args[1]
-        assert "Entry: `3000.0`" in args[1]
-        assert "Exit (approx): `3100.0`" in args[1]
+        assert "Entry: `3000.00`" in args[1]
+        assert "Exit (approx): `3100.00`" in args[1]
 
 
 @pytest.mark.asyncio

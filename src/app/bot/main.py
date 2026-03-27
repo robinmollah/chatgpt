@@ -12,7 +12,9 @@ from sqlalchemy import delete, select
 from app.bot.alert_worker import monitor_database_alerts
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.models.alert import Alert
 from app.models.telegram_report import TelegramReport
+from app.schemas.alert import AlertCreate
 from app.schemas.position import Position
 from app.services.chatgpt import chatgpt_service
 from app.services.crypto import crypto_service
@@ -28,6 +30,42 @@ db_alert_monitor_task: asyncio.Task | None = None
 
 # Track previous state to compute diffs
 previous_positions_state: Dict[str, Position] = {}
+
+ALERT_CONDITIONS = {">", "<", ">=", "<="}
+ASK_AI_CALLBACK = "ask_ai"
+
+
+def _fmt_price(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value:.2f}"
+
+
+def _format_alert_row(alert: Alert) -> str:
+    status = "active" if alert.is_active and not alert.is_triggered else "paused"
+    if alert.is_triggered:
+        status = "triggered"
+
+    description = f"\nNote: {alert.description}" if alert.description else ""
+    return (
+        f"`#{alert.id}` {alert.symbol} {alert.condition} `{_fmt_price(alert.price)}` "
+        f"[{status}]"
+        f"{description}"
+    )
+
+
+def _build_alert_help() -> str:
+    return (
+        "Manage alerts with:\n"
+        "/alerts list [limit]\n"
+        "/alerts add <symbol> <condition> <price> [description]\n"
+        "/alerts enable <id>\n"
+        "/alerts disable <id>\n"
+        "/alerts delete <id>\n\n"
+        "Examples:\n"
+        "/alerts add BTC/USDT >= 70000 breakout watch\n"
+        "/alerts list 10"
+    )
 
 
 async def position_change_callback(new_positions: List[Position] | None, error: str | None = None):
@@ -63,7 +101,7 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
         message = (
             f"🚀 *NEW POSITION OPENED*\n\n"
             f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
-            f"Entry: `{p.entryPrice}`\n"
+            f"Entry: `{_fmt_price(p.entryPrice)}`\n"
             f"Size: `{p.contracts}`\n"
             f"PNL: `{pnl_val:.3f}` {pnl_emoji}"
         )
@@ -94,8 +132,8 @@ async def position_change_callback(new_positions: List[Position] | None, error: 
         message = (
             f"🛑 *POSITION CLOSED*\n\n"
             f"*{p.symbol}* ({p.leverage}x)\n"
-            f"Entry: `{p.entryPrice}`\n"
-            f"Exit (approx): `{p.markPrice}`\n"
+            f"Entry: `{_fmt_price(p.entryPrice)}`\n"
+            f"Exit (approx): `{_fmt_price(p.markPrice)}`\n"
             f"PNL: `{pnl_val:.3f}` {pnl_emoji}"
         )
         for chat_id in settings.TELEGRAM_CHAT_IDS:
@@ -130,7 +168,7 @@ def auth_required(func):
         user_id = str(message.from_user.id)
         logger.info(f"Received message from {user_id}: {message.text or '[no text]'}")
 
-        if settings.TELEGRAM_CHAT_IDS and user_id not in settings.TELEGRAM_CHAT_IDS:
+        if not _is_telegram_user_authorized(user_id):
             logger.warning(f"Unauthorized access attempt from {user_id}. Allowed IDs: {settings.TELEGRAM_CHAT_IDS}")
             # Optional: send a message back so the user knows they are blocked
             # await message.answer("🚫 You are not authorized to use this bot.")
@@ -138,6 +176,10 @@ def auth_required(func):
         return await func(message, *args, **kwargs)
 
     return wrapper
+
+
+def _is_telegram_user_authorized(user_id: str) -> bool:
+    return not settings.TELEGRAM_CHAT_IDS or user_id in settings.TELEGRAM_CHAT_IDS
 
 
 async def send_positions_report(chat_id: str, bot_instance: Bot, message_id: int | None = None) -> int | None:
@@ -156,12 +198,17 @@ async def send_positions_report(chat_id: str, bot_instance: Bot, message_id: int
             for p in positions:
                 emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
                 pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
+                margin = None
+                if p.notional is not None and p.leverage and p.leverage > 0:
+                    margin = abs(p.notional) / p.leverage
                 response_lines.append(
                     f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
-                    f"Entry: {p.entryPrice}\n"
-                    f"Mark: {p.markPrice}\n"
+                    f"Entry: {_fmt_price(p.entryPrice)}\n"
+                    f"Mark: {_fmt_price(p.markPrice)}\n"
                     f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
                     f"Size: {p.contracts}\n"
+                    f"Liq: {_fmt_price(p.liquidationPrice)}\n"
+                    f"Margin: {_fmt_price(margin)}\n"
                 )
             response_lines.append(f"\n_Last updated: {timestamp}_")
             text = "\n".join(response_lines)
@@ -209,6 +256,9 @@ async def periodic_report_worker(chat_id: str, bot_instance: Bot, interval_minut
 @auth_required
 async def cmd_start(message: types.Message, **kwargs):
     logger.info("Handling /start command")
+    keyboard = types.InlineKeyboardMarkup(
+        inline_keyboard=[[types.InlineKeyboardButton(text="Ask AI", callback_data=ASK_AI_CALLBACK)]]
+    )
     await message.answer(
         "Welcome to the Autotrader Bot! 🚀\n\n"
         "Available commands:\n"
@@ -219,8 +269,25 @@ async def cmd_start(message: types.Message, **kwargs):
         "/analyze <symbol> <timeframe> [limit] - Request AI analysis\n"
         "/chatgpt <prompt> - Chat with AI directly\n"
         "/report <minutes> - Register for periodic positions report (use 0 to stop)\n"
-        "/closeall - Emergency market close all positions\n"
+        "/alerts ... - Manage alerts (list/add/enable/disable/delete)\n"
+        "/closeall - Emergency market close all positions\n",
+        reply_markup=keyboard,
     )
+
+
+@dp.callback_query(lambda c: c.data == ASK_AI_CALLBACK)
+async def cb_ask_ai(callback_query: types.CallbackQuery):
+    user_id = str(callback_query.from_user.id)
+    if not _is_telegram_user_authorized(user_id):
+        await callback_query.answer("You are not authorized to use this bot.", show_alert=True)
+        return
+
+    await callback_query.answer()
+    if callback_query.message:
+        await callback_query.message.answer(
+            "Use `/chatgpt <your prompt>` to ask AI.\n"
+            "Example: `/chatgpt summarize BTC trend today`"
+        )
 
 
 @dp.message(Command("report"))
@@ -272,8 +339,131 @@ async def cmd_report(message: types.Message, **kwargs):
     # Start new task
     task = asyncio.create_task(periodic_report_worker(user_id, bot, minutes))
     report_tasks[user_id] = task
-
     await message.answer(f"✅ Successfully registered! You will receive a positions report every {minutes} minutes.")
+
+
+@dp.message(Command("alerts"))
+@auth_required
+async def cmd_alerts(message: types.Message, **kwargs):
+    logger.info("Handling /alerts command")
+    args = message.text.split()[1:]
+
+    if not args:
+        await message.answer(_build_alert_help())
+        return
+
+    action = args[0].lower()
+
+    try:
+        async with SessionLocal() as db:
+            if action == "list":
+                limit = 10
+                if len(args) > 1:
+                    try:
+                        limit = max(1, min(50, int(args[1])))
+                    except ValueError:
+                        await message.answer("⚠️ Please provide a valid number for the list limit.")
+                        return
+
+                result = await db.execute(select(Alert).order_by(Alert.id.desc()).limit(limit))
+                alerts = result.scalars().all()
+                if not alerts:
+                    await message.answer("No alerts found.\n\n" + _build_alert_help())
+                    return
+
+                lines = ["🔔 *Alerts*"]
+                for alert in alerts:
+                    lines.append(_format_alert_row(alert))
+                await message.answer("\n".join(lines))
+                return
+
+            if action == "add":
+                if len(args) < 4:
+                    await message.answer("Usage: `/alerts add <symbol> <condition> <price> [description]`")
+                    return
+
+                symbol = args[1].upper()
+                condition = args[2]
+                if condition not in ALERT_CONDITIONS:
+                    await message.answer("⚠️ Condition must be one of: `>`, `<`, `>=`, `<=`.")
+                    return
+
+                try:
+                    price = float(args[3])
+                except ValueError:
+                    await message.answer("⚠️ Please provide a valid numeric price.")
+                    return
+
+                description = " ".join(args[4:]).strip() if len(args) > 4 else None
+                alert_in = AlertCreate(symbol=symbol, condition=condition, price=price, description=description)
+                alert = Alert(
+                    symbol=alert_in.symbol,
+                    condition=alert_in.condition,
+                    price=alert_in.price,
+                    description=alert_in.description,
+                    is_active=True,
+                    is_triggered=False,
+                )
+                db.add(alert)
+                await db.commit()
+                await db.refresh(alert)
+                await message.answer(f"✅ Alert created: {_format_alert_row(alert)}")
+                return
+
+            if action in {"enable", "disable"}:
+                if len(args) < 2:
+                    await message.answer(f"Usage: `/alerts {action} <id>`")
+                    return
+
+                try:
+                    alert_id = int(args[1])
+                except ValueError:
+                    await message.answer("⚠️ Please provide a valid alert ID.")
+                    return
+
+                result = await db.execute(select(Alert).where(Alert.id == alert_id))
+                alert = result.scalars().first()
+                if not alert:
+                    await message.answer("⚠️ Alert not found.")
+                    return
+
+                alert.is_active = action == "enable"
+                if action == "enable":
+                    alert.is_triggered = False
+                    alert.triggered_at = None
+
+                db.add(alert)
+                await db.commit()
+                await db.refresh(alert)
+                await message.answer(f"✅ Alert updated: {_format_alert_row(alert)}")
+                return
+
+            if action == "delete":
+                if len(args) < 2:
+                    await message.answer("Usage: `/alerts delete <id>`")
+                    return
+
+                try:
+                    alert_id = int(args[1])
+                except ValueError:
+                    await message.answer("⚠️ Please provide a valid alert ID.")
+                    return
+
+                result = await db.execute(select(Alert).where(Alert.id == alert_id))
+                alert = result.scalars().first()
+                if not alert:
+                    await message.answer("⚠️ Alert not found.")
+                    return
+
+                await db.delete(alert)
+                await db.commit()
+                await message.answer(f"🗑️ Alert #{alert_id} deleted.")
+                return
+
+            await message.answer(_build_alert_help())
+    except Exception as e:
+        logger.error(f"Error handling alerts command: {e}", exc_info=True)
+        await message.answer("⚠️ Error managing alerts.")
 
 
 @dp.message(Command("positions"))
@@ -295,8 +485,8 @@ async def cmd_positions(message: types.Message, **kwargs):
             pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
             response_lines.append(
                 f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
-                f"Entry: {p.entryPrice}\n"
-                f"Mark: {p.markPrice}\n"
+                f"Entry: {_fmt_price(p.entryPrice)}\n"
+                f"Mark: {_fmt_price(p.markPrice)}\n"
                 f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
                 f"Size: {p.contracts}\n"
             )
@@ -418,6 +608,10 @@ async def cmd_chatgpt(message: types.Message, **kwargs):
         await message.answer("Usage: `/chatgpt <your prompt>`\nExample: `/chatgpt explain bitcoin`")
         return
 
+    await _run_chatgpt_prompt(message, prompt)
+
+
+async def _run_chatgpt_prompt(message: types.Message, prompt: str):
     status_msg = await message.answer("🤖 ChatGPT is thinking...")
 
     try:
@@ -444,6 +638,7 @@ async def cmd_chatgpt(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error during ChatGPT completion: {e}")
         await status_msg.edit_text("⚠️ An error occurred while communicating with ChatGPT.")
+
 
 
 @dp.message(Command("analyze"))
@@ -517,6 +712,17 @@ async def cmd_closeall(message: types.Message, **kwargs):
     except Exception as e:
         logger.error(f"Error during closeall: {e}")
         await status_msg.edit_text("⚠️ An error occurred while trying to close positions.")
+
+
+@dp.message()
+@auth_required
+async def handle_plain_text_as_chatgpt(message: types.Message, **kwargs):
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        return
+
+    logger.info("Handling plain text as ChatGPT prompt")
+    await _run_chatgpt_prompt(message, text)
 
 
 async def start_bot():
