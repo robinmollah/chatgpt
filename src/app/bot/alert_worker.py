@@ -12,6 +12,18 @@ from app.models.alert import Alert
 from app.services.crypto import crypto_service
 
 logger = logging.getLogger("autotrader.bot.alert_worker")
+PNL_ALERT_SYMBOLS = {"PNL", "TOTAL_PNL", "PNL_TOTAL"}
+
+
+def _is_pnl_alert_symbol(symbol: str | None) -> bool:
+    if not symbol:
+        return False
+    return symbol.strip().upper() in PNL_ALERT_SYMBOLS
+
+
+async def _fetch_total_unrealized_pnl() -> float:
+    positions = await crypto_service.get_positions()
+    return sum((position.unrealizedPnl or 0.0) for position in positions)
 
 
 def _is_alert_triggered(alert: Alert, current_price: float) -> bool:
@@ -28,6 +40,16 @@ def _is_alert_triggered(alert: Alert, current_price: float) -> bool:
 
 def _build_alert_message(alert: Alert, current_price: float) -> str:
     emoji = "🔔"
+    if _is_pnl_alert_symbol(alert.symbol):
+        message = (
+            f"{emoji} *PNL ALERT TRIGGERED*\n\n"
+            f"*TOTAL PNL* {alert.condition} `{alert.price}`\n"
+            f"Current PNL: `{current_price}`\n"
+        )
+        if alert.description:
+            message += f"\nNote: {alert.description}"
+        return message
+
     message = (
         f"{emoji} *PRICE ALERT TRIGGERED*\n\n"
         f"*{alert.symbol}* {alert.condition} `{alert.price}`\n"
@@ -47,11 +69,43 @@ async def _fetch_prices_for_symbols(symbols: List[str]) -> Dict[str, float]:
     if not symbols:
         return {}
 
+    price_symbols = sorted({symbol for symbol in symbols if not _is_pnl_alert_symbol(symbol)})
+    needs_pnl = any(_is_pnl_alert_symbol(symbol) for symbol in symbols)
+    values: Dict[str, float] = {}
+
+    if price_symbols:
+        try:
+            values.update(await crypto_service.watch_live_prices(price_symbols))
+        except Exception as websocket_error:
+            logger.warning(f"WebSocket price watch failed, falling back to REST ticker fetch: {websocket_error}")
+            values.update(await crypto_service.get_tickers(price_symbols))
+
+    if needs_pnl:
+        try:
+            pnl_value = await _fetch_total_unrealized_pnl()
+            for symbol in symbols:
+                if _is_pnl_alert_symbol(symbol):
+                    values[symbol] = pnl_value
+        except Exception as pnl_error:
+            logger.warning(f"Could not fetch total unrealized PNL for alerts: {pnl_error}")
+
+    return values
+
+
+def _resolve_observed_value(alert: Alert, current_prices: Dict[str, float]) -> float | None:
+    if _is_pnl_alert_symbol(alert.symbol):
+        value = current_prices.get(alert.symbol)
+        if value is not None:
+            return value
+        return current_prices.get("PNL")
+
     try:
-        return await crypto_service.watch_live_prices(symbols)
-    except Exception as websocket_error:
-        logger.warning(f"WebSocket price watch failed, falling back to REST ticker fetch: {websocket_error}")
-        return await crypto_service.get_tickers(symbols)
+        value = current_prices.get(alert.symbol)
+        if value is not None:
+            return value
+        return current_prices.get((alert.symbol or "").upper())
+    except Exception:
+        return None
 
 
 async def _process_active_alerts(bot: Bot, active_alerts: List[Alert], current_prices: Dict[str, float]) -> int:
@@ -65,7 +119,7 @@ async def _process_active_alerts(bot: Bot, active_alerts: List[Alert], current_p
         persisted_alerts = result.scalars().all()
 
         for alert in persisted_alerts:
-            current_price = current_prices.get(alert.symbol)
+            current_price = _resolve_observed_value(alert, current_prices)
             if current_price is None:
                 continue
 

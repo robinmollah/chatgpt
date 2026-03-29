@@ -86,6 +86,26 @@ async def test_alerts_add_creates_alert():
 
 
 @pytest.mark.asyncio
+async def test_alerts_add_pnl_creates_normalized_pnl_alert():
+    message = AsyncMock()
+    message.text = "/alerts add pnl <= -0.1 max loss"
+    message.from_user.id = 123
+
+    fake_session = _FakeSession()
+    with patch("app.bot.main.settings") as mock_settings:
+        mock_settings.TELEGRAM_CHAT_IDS = ["123"]
+        with patch("app.bot.main.SessionLocal", return_value=fake_session):
+            await cmd_alerts(message)
+
+    message.answer.assert_awaited()
+    assert fake_session.committed is True
+    alert = fake_session.added[0]
+    assert alert.symbol == "PNL"
+    assert alert.condition == "<="
+    assert alert.price == -0.1
+
+
+@pytest.mark.asyncio
 async def test_alerts_enable_updates_state():
     alert = Alert(id=1, symbol="BTC/USDT", condition=">", price=70000.0, is_active=False, is_triggered=True)
     message = AsyncMock()

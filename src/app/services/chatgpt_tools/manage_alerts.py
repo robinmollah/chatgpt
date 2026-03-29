@@ -6,11 +6,19 @@ from app.db.session import SessionLocal
 from app.models.alert import Alert
 
 ALERT_CONDITIONS = {">", "<", ">=", "<="}
+PNL_ALERT_SYMBOLS = {"PNL", "TOTAL_PNL", "PNL_TOTAL"}
+
+
+def _normalize_alert_symbol(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if normalized in PNL_ALERT_SYMBOLS:
+        return "PNL"
+    return normalized
 
 MANAGE_ALERTS_SCHEMA: Dict[str, Any] = {
     "type": "function",
     "name": "manage_alerts",
-    "description": "Create, list, enable, disable, or delete price alerts.",
+    "description": "Create, list, enable, disable, or delete alerts. Use symbol=PNL for total unrealized PNL alerts.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -25,7 +33,7 @@ MANAGE_ALERTS_SCHEMA: Dict[str, Any] = {
             },
             "symbol": {
                 "type": ["string", "null"],
-                "description": "Trading symbol for a new alert, e.g. BTC/USDT.",
+                "description": "Trading symbol for a new alert (e.g. BTC/USDT) or PNL for total unrealized PNL.",
             },
             "condition": {
                 "type": ["string", "null"],
@@ -146,7 +154,7 @@ async def manage_alerts(args: Dict[str, Any]) -> Dict[str, Any]:
 
         if action == "add":
             symbol_raw = args.get("symbol")
-            symbol = str(symbol_raw).strip().upper() if symbol_raw is not None else ""
+            symbol = _normalize_alert_symbol(str(symbol_raw)) if symbol_raw is not None else ""
 
             condition_raw = args.get("condition")
             condition = str(condition_raw).strip() if condition_raw is not None else ""
@@ -198,7 +206,7 @@ async def manage_alerts(args: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValueError("Alert updates must be an object.")
 
             if "symbol" in updates and updates["symbol"] is not None:
-                alert.symbol = str(updates["symbol"]).strip().upper()
+                alert.symbol = _normalize_alert_symbol(str(updates["symbol"]))
             if "condition" in updates and updates["condition"] is not None:
                 condition = str(updates["condition"]).strip()
                 if condition not in ALERT_CONDITIONS:

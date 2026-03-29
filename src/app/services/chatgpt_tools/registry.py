@@ -10,12 +10,20 @@ from app.services.chatgpt_tools.market_structure import (
     get_open_interest_data,
     get_order_book_data,
 )
+from app.services.chatgpt_tools.position_history import (
+    GET_POSITION_HISTORY_SCHEMA,
+    GET_SPOT_TRADE_HISTORY_SCHEMA,
+    get_position_history_data,
+    get_spot_trade_history_data,
+)
 from app.services.chatgpt_tools.telegram import SEND_TELEGRAM_MESSAGE_SCHEMA, send_telegram_message
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ADD_NUMBERS_SCHEMA,
     MANAGE_ALERTS_SCHEMA,
     GET_MARKET_DATA_SCHEMA,
+    GET_POSITION_HISTORY_SCHEMA,
+    GET_SPOT_TRADE_HISTORY_SCHEMA,
     *MARKET_STRUCTURE_SCHEMAS,
     SEND_TELEGRAM_MESSAGE_SCHEMA,
 ]
@@ -32,6 +40,10 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         return await manage_alerts(args)
     if name == "get_market_data":
         return await get_market_data(args["symbol"])
+    if name == "get_position_history_data":
+        return await get_position_history_data(args.get("limit"))
+    if name == "get_spot_trade_history_data":
+        return await get_spot_trade_history_data(args["symbol"], args.get("limit"))
     if name == "get_candle_data":
         return await get_candle_data(args["symbol"], args["timeframe"], args["limit"])
     if name == "get_funding_rate_data":

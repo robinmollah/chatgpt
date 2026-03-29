@@ -117,6 +117,27 @@ async def test_manage_alerts_add_creates_alert():
 
 
 @pytest.mark.asyncio
+async def test_manage_alerts_add_normalizes_pnl_symbol():
+    fake_session = _FakeSession()
+
+    with patch("app.services.chatgpt_tools.manage_alerts.SessionLocal", return_value=fake_session):
+        result = await chatgpt_service._manage_alerts(
+            {
+                "action": "add",
+                "symbol": "total_pnl",
+                "condition": "<=",
+                "price": -0.1,
+                "description": "max loss",
+            }
+        )
+
+    assert result["status"] == "created"
+    alert = fake_session.added[0]
+    assert alert.symbol == "PNL"
+    assert alert.price == -0.1
+
+
+@pytest.mark.asyncio
 async def test_manage_alerts_enable_updates_alert():
     alert = Alert(id=2, symbol="ETH/USDT", condition="<", price=3000.0, is_active=False, is_triggered=True)
     fake_session = _FakeSession([alert])
@@ -233,6 +254,88 @@ async def test_get_market_data_falls_back_to_all_tickers():
 
     assert result["symbol"] == "BTC/USDT"
     assert result["price"] == 70222.2
+
+
+@pytest.mark.asyncio
+async def test_get_position_history_data_tool():
+    payload = [
+        {
+            "symbol": "BTCUSDT",
+            "incomeType": "REALIZED_PNL",
+            "income": "-0.12",
+            "asset": "USDT",
+            "info": "CLOSED",
+            "tradeId": "123",
+            "time": 1700000000000,
+        },
+        {
+            "symbol": "ETHUSDT",
+            "incomeType": "REALIZED_PNL",
+            "income": "0.22",
+            "asset": "USDT",
+            "info": "CLOSED",
+            "tradeId": "124",
+            "time": 1700000001000,
+        },
+    ]
+    with patch(
+        "app.services.chatgpt_tools.position_history.crypto_service.get_position_history",
+        new=AsyncMock(return_value=payload),
+    ):
+        result = await chatgpt_service._call_function("get_position_history_data", {"limit": 20})
+
+    assert result["limit"] == 20
+    assert result["count"] == 2
+    assert result["total_realized_pnl"] == pytest.approx(0.10)
+    assert result["trades"][0]["symbol"] == "BTCUSDT"
+    assert result["trades"][0]["income"] == -0.12
+    assert result["source"] == "binance"
+
+
+@pytest.mark.asyncio
+async def test_get_spot_trade_history_data_tool():
+    payload = [
+        {
+            "id": "1",
+            "symbol": "BTC/USDT",
+            "side": "buy",
+            "amount": 0.01,
+            "price": 70000.0,
+            "cost": 700.0,
+            "fee_cost": 0.7,
+            "fee_currency": "USDT",
+            "timestamp": 1700000000000,
+            "datetime": "2023-01-01T00:00:00Z",
+        },
+        {
+            "id": "2",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "amount": 0.01,
+            "price": 71000.0,
+            "cost": 710.0,
+            "fee_cost": 0.71,
+            "fee_currency": "USDT",
+            "timestamp": 1700000001000,
+            "datetime": "2023-01-01T00:01:00Z",
+        },
+    ]
+    with patch(
+        "app.services.chatgpt_tools.position_history.crypto_service.get_spot_trade_history",
+        new=AsyncMock(return_value=payload),
+    ):
+        result = await chatgpt_service._call_function(
+            "get_spot_trade_history_data",
+            {"symbol": "BTC/USDT", "limit": 20},
+        )
+
+    assert result["symbol"] == "BTC/USDT"
+    assert result["count"] == 2
+    assert result["buy_count"] == 1
+    assert result["sell_count"] == 1
+    assert result["buy_notional"] == 700.0
+    assert result["sell_notional"] == 710.0
+    assert result["source"] == "binance"
 
 
 @pytest.mark.asyncio
