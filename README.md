@@ -1,71 +1,61 @@
 # chatgpt_agent
 
-Reusable ChatGPT agent package for Python apps that need:
-- OAuth-first ChatGPT access
-- Tool-calling with strict JSON schemas
+Reusable Python package to run ChatGPT with:
+- OAuth-first authentication
+- Strict tool-calling (`function` tools)
 - Pluggable session/auth persistence
 - Optional Telegram adapter hooks
 
-This package is shipped from this repository under `src/chatgpt_agent`.
+## What you get
 
-## Features
+- `ChatAgent.complete(...)` high-level async API
+- Internal Responses API streaming and tool loop handling
+- Tool abstractions: `ToolSpec`, `ToolRegistry`, `ToolContext`
+- Storage abstractions: `SessionStore`, `AuthStore`
+- In-memory defaults for local/testing
+- Telegram helpers: `telegram_session_id`, `complete_from_telegram_text`
 
-- High-level async `ChatAgent.complete(...)` API
-- Built-in Responses API streaming + internal tool loop
-- Strict tool registry (`ToolSpec`, `ToolRegistry`)
-- `SessionStore` abstraction with in-memory implementation
-- `AuthProvider` abstraction with browser OAuth implementation
-- Telegram session helper + completion adapter
+## Install
 
-## Package structure
+### From the package repository
+
+```bash
+pip install "git+ssh://git@github.com/robinmollah/chatgpt.git"
+```
+
+### From local path
+
+```bash
+pip install -e /absolute/path/to/chatgpt
+```
+
+### Poetry
+
+```bash
+poetry add --editable /absolute/path/to/chatgpt
+```
+
+## Package layout
 
 ```text
 chatgpt_agent/
   auth/
-    base.py
-    oauth_browser.py
   client/
-    agent.py
-  tools/
-    registry.py
-  storage/
-    base.py
-    memory.py
   integrations/telegram/
-    adapter.py
+  storage/
+  tools/
   types/
-    models.py
   factory.py
-```
-
-## Installation
-
-### 1) Install from git repo
-
-```bash
-pip install "git+https://github.com/<org>/<repo>.git"
-```
-
-### 2) Install from local path (recommended for active development)
-
-```bash
-pip install -e /absolute/path/to/autotrader-backend
-```
-
-### 3) Poetry project dependency from local path
-
-```bash
-poetry add --editable /absolute/path/to/autotrader-backend
 ```
 
 ## Quick start
 
 ```python
-from chatgpt_agent import AgentConfig, ToolSpec
+from chatgpt_agent import AgentConfig
 from chatgpt_agent.auth import OAuthBrowserAuthProvider
 from chatgpt_agent.client import ChatAgent
-from chatgpt_agent.storage import InMemorySessionStore, InMemoryAuthStore
-from chatgpt_agent.tools import ToolRegistry, ToolContext
+from chatgpt_agent.storage import InMemoryAuthStore, InMemorySessionStore
+from chatgpt_agent.tools import ToolContext, ToolRegistry, ToolSpec
 
 
 async def add_numbers(args, _ctx: ToolContext):
@@ -88,43 +78,37 @@ tool = ToolSpec(
     strict=True,
 )
 
-registry = ToolRegistry([tool])
-auth_store = InMemoryAuthStore()
-session_store = InMemorySessionStore()
-
-auth_provider = OAuthBrowserAuthProvider(
-    client_id="your_client_id",
-    auth_url="https://auth.openai.com/oauth/authorize",
-    token_url="https://auth.openai.com/oauth/token",
-    redirect_uri="http://localhost:1455/auth/callback",
-    callback_host="0.0.0.0",
-    callback_port=1455,
-    auth_store=auth_store,
-)
-
 agent = ChatAgent(
     config=AgentConfig(
         model="gpt-5.3-codex",
         api_url="https://chatgpt.com/backend-api/codex/responses",
     ),
-    auth_provider=auth_provider,
-    session_store=session_store,
-    tool_registry=registry,
+    auth_provider=OAuthBrowserAuthProvider(
+        client_id="your_client_id",
+        auth_url="https://auth.openai.com/oauth/authorize",
+        token_url="https://auth.openai.com/oauth/token",
+        redirect_uri="http://localhost:1455/auth/callback",
+        callback_host="0.0.0.0",
+        callback_port=1455,
+        auth_store=InMemoryAuthStore(),
+    ),
+    session_store=InMemorySessionStore(),
+    tool_registry=ToolRegistry([tool]),
 )
 
-result = await agent.complete(
-    prompt="What is 12.5 + 7.3? Use tool.",
+response = await agent.complete(
+    prompt="What is 12.5 + 7.3? Use the tool.",
     session_id="chat:123",
     continue_session=True,
 )
 
-print(result.text)
-print(result.tool_calls)
+print(response.text)
+print(response.tool_calls)
 ```
 
-## Public API
+## Core API
 
-### Types
+### Config and response
 
 - `AgentConfig`
   - `model`, `api_url`, `timeout_seconds`, `max_tool_rounds`
@@ -132,111 +116,77 @@ print(result.tool_calls)
   - `verbosity`, `reasoning_effort`, `reasoning_summary`
 - `AgentResponse`
   - `text`, `tool_calls`, `raw_response`
-- `ToolSpec`
-  - `name`, `description`, `parameters`, `handler`, `strict`
-- `ToolContext`
-  - `session_id`, `extra_context`
-- `ChatMessage`, `ChatContentItem`, `Attachment`
 
-### Core classes
+### Auth
 
-- `ChatAgent`
-- `ToolRegistry`
-- `AuthProvider` (interface)
+- `AuthProvider` interface
 - `OAuthBrowserAuthProvider`
-- `SessionStore` (interface)
+
+### Tools
+
+- `ToolSpec`
+- `ToolContext` (`session_id`, `extra_context`)
+- `ToolRegistry`
+
+### Storage
+
+- `SessionStore` interface: `load`, `save`, `clear`
+- `AuthStore` interface: `load`, `save`
 - `InMemorySessionStore`, `InMemoryAuthStore`
 
-### Factory
+### Helpers
 
-- `create_default_agent(config, auth_provider, session_store, tools=None)`
+- `create_default_agent(...)`
+- Telegram adapter functions in `chatgpt_agent.integrations.telegram`
 
-## Tool system (custom tools)
+## Custom tools
 
-Tools are registered through `ToolRegistry` and executed by name when the model emits `function_call`.
+### Contract
 
-### Tool contract
-
-- `parameters` must be JSON-schema-like object schema.
-- Use strict schemas (`additionalProperties: false`) to minimize tool-call errors.
+- Tool schema should be strict JSON object schema.
 - Handler signature:
   - `async def handler(args: dict, context: ToolContext) -> Any`
 
-### Minimal template
+### Template
 
 ```python
 from typing import Any, Dict
-from chatgpt_agent.tools import ToolSpec, ToolContext
+from chatgpt_agent.tools import ToolContext, ToolSpec
 
-
-MY_SCHEMA = {
+GET_PRICE_SCHEMA = {
     "type": "object",
     "properties": {
         "symbol": {"type": "string"},
-        "limit": {"type": "integer"},
     },
-    "required": ["symbol", "limit"],
+    "required": ["symbol"],
     "additionalProperties": False,
 }
 
 
-async def my_handler(args: Dict[str, Any], context: ToolContext) -> Dict[str, Any]:
+async def get_price_handler(args: Dict[str, Any], context: ToolContext) -> Dict[str, Any]:
     return {
         "symbol": args["symbol"],
-        "limit": args["limit"],
-        "session_id": context.session_id,
         "chat_id": context.extra_context.get("chat_id"),
     }
 
 
-my_tool = ToolSpec(
-    name="get_symbol_data",
-    description="Fetch data for a symbol",
-    parameters=MY_SCHEMA,
-    handler=my_handler,
+tool = ToolSpec(
+    name="get_price",
+    description="Get price for a symbol",
+    parameters=GET_PRICE_SCHEMA,
+    handler=get_price_handler,
     strict=True,
 )
 ```
 
-## Session and auth persistence
+## Telegram integration
 
-### Session history
-
-`SessionStore` controls chat memory persistence.
-
-- `load(session_id) -> List[ChatMessage]`
-- `save(session_id, messages) -> None`
-- `clear(session_id) -> None`
-
-Default: `InMemorySessionStore` (process-lifetime memory).
-
-For production, inject your own store (Redis/DB).
-
-### OAuth credentials
-
-`OAuthBrowserAuthProvider` depends on `AuthStore`:
-
-- `load() -> dict`
-- `save(auth: dict) -> None`
-
-Default example: `InMemoryAuthStore`.
-You can implement Redis/file/DB-backed `AuthStore` in the host app.
-
-## Telegram integration (adapter hooks)
-
-This package provides helper hooks, not a full bot router.
+This package intentionally provides adapter hooks, not a full bot command router.
 
 ```python
-from chatgpt_agent.integrations.telegram import (
-    complete_from_telegram_text,
-    telegram_session_id,
-)
+from chatgpt_agent.integrations.telegram import complete_from_telegram_text
 
-# session key helper
-sid = telegram_session_id(message.chat.id)
-
-# run completion
-response = await complete_from_telegram_text(
+result = await complete_from_telegram_text(
     agent=agent,
     text=message.text,
     chat_id=message.chat.id,
@@ -245,10 +195,10 @@ response = await complete_from_telegram_text(
     extra_context={"user_id": str(message.from_user.id)},
 )
 
-await message.answer(response.text)
+await message.answer(result.text)
 ```
 
-### aiogram usage sketch
+### aiogram sketch
 
 ```python
 @dp.message(Command("chatgpt"))
@@ -267,30 +217,20 @@ async def cmd_chatgpt(message: types.Message):
     await message.answer(result.text)
 ```
 
-## Behavior details
+## Persistence notes
 
-- Assistant/user content normalization is handled internally so assistant turn text is serialized as `output_text`.
-- Tool loop is bounded by `AgentConfig.max_tool_rounds`.
-- If no final text is returned by the API response, agent raises a descriptive error.
-- `disable_history=True` skips session persistence for that request.
+- `InMemorySessionStore` is process-lifetime only.
+- For production, provide your own `SessionStore` and `AuthStore` (Redis/DB/file).
+- `disable_history=True` skips saving history for that request.
 
-## Error handling recommendations
+## Behavior guarantees
 
-- Catch exceptions around `agent.complete(...)` in your bot/API layer.
-- Return user-safe messages while logging detailed error text.
-- For tool handlers, raise `ValueError` for input validation issues and let caller map to user-friendly output.
+- Assistant messages are normalized to `output_text` format automatically.
+- Tool loop is bounded by `max_tool_rounds`.
+- Tool-call outputs are fed back to the model in Responses API format.
 
-## Testing recommendations for host apps
+## Error handling guidance
 
-- Unit-test tool handlers independently.
-- Add integration tests for:
-  - single tool call success
-  - multi-step tool loop
-  - max tool round overflow
-  - session isolation by chat/session id
-  - OAuth token refresh path
-
-## Notes for this repository
-
-- This repo currently wraps `chatgpt_agent` from `src/app/services/chatgpt.py` for backward compatibility with existing bot/service call paths.
-- Existing `app.services.chatgpt_tools.*` modules are still used and registered through adapters.
+- Wrap `agent.complete(...)` in your bot/API error boundary.
+- Log raw exceptions server-side.
+- Return user-safe messages at the transport layer.
