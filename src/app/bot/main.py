@@ -33,6 +33,14 @@ previous_positions_state: Dict[str, Position] = {}
 
 ALERT_CONDITIONS = {">", "<", ">=", "<="}
 ASK_AI_CALLBACK = "ask_ai"
+PNL_ALERT_SYMBOLS = {"PNL", "TOTAL_PNL", "PNL_TOTAL"}
+
+
+def _normalize_alert_symbol(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if normalized in PNL_ALERT_SYMBOLS:
+        return "PNL"
+    return normalized
 
 
 def _fmt_price(value: float | None) -> str:
@@ -41,14 +49,19 @@ def _fmt_price(value: float | None) -> str:
     return f"{value:.2f}"
 
 
+def _current_mode_label() -> str:
+    return crypto_service.get_market_mode().upper()
+
+
 def _format_alert_row(alert: Alert) -> str:
     status = "active" if alert.is_active and not alert.is_triggered else "paused"
     if alert.is_triggered:
         status = "triggered"
 
+    symbol_label = "TOTAL_PNL" if alert.symbol == "PNL" else alert.symbol
     description = f"\nNote: {alert.description}" if alert.description else ""
     return (
-        f"`#{alert.id}` {alert.symbol} {alert.condition} `{_fmt_price(alert.price)}` "
+        f"`#{alert.id}` {symbol_label} {alert.condition} `{_fmt_price(alert.price)}` "
         f"[{status}]"
         f"{description}"
     )
@@ -64,6 +77,7 @@ def _build_alert_help() -> str:
         "/alerts delete <id>\n\n"
         "Examples:\n"
         "/alerts add BTC/USDT >= 70000 breakout watch\n"
+        "/alerts add PNL <= -0.1 max loss guard\n"
         "/alerts list 10"
     )
 
@@ -161,6 +175,18 @@ async def send_telegram_notification(message: str):
             logger.error(f"Failed to send manual notification to {chat_id}: {e}")
 
 
+async def _broadcast_lifecycle_message(message: str):
+    global bot
+    if not bot or not settings.TELEGRAM_CHAT_IDS:
+        return
+
+    for chat_id in settings.TELEGRAM_CHAT_IDS:
+        try:
+            await bot.send_message(chat_id, message)
+        except Exception as e:
+            logger.error(f"Failed to send lifecycle message to {chat_id}: {e}")
+
+
 def auth_required(func):
     """Decorator to restrict bot commands to the configured TELEGRAM_CHAT_IDS."""
 
@@ -185,33 +211,46 @@ def _is_telegram_user_authorized(user_id: str) -> bool:
 async def send_positions_report(chat_id: str, bot_instance: Bot, message_id: int | None = None) -> int | None:
     """Fetches and sends or updates the positions report to a specific chat."""
     try:
-        positions = await crypto_service.get_positions(include_orders=True)
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        if not positions:
-            text = f"📊 *Periodic Report:*\nNo active positions.\n\n_Last updated: {timestamp}_"
+        if crypto_service.is_spot_mode():
+            balances = await crypto_service.get_spot_balances(min_total=0.0)
+            if not balances:
+                text = f"📊 *Periodic Spot Report:*\nNo assets found.\n\n_Last updated: {timestamp}_"
+            else:
+                lines = ["📊 *Periodic Spot Wallet Report:*"]
+                for row in balances[:20]:
+                    lines.append(
+                        f"*{row['asset']}*  Total: `{row['total']:.6f}`  "
+                        f"Free: `{row['free']:.6f}`  Used: `{row['used']:.6f}`"
+                    )
+                lines.append(f"\n_Last updated: {timestamp}_")
+                text = "\n".join(lines)
         else:
+            positions = await crypto_service.get_positions(include_orders=True)
+            if not positions:
+                text = f"📊 *Periodic Report:*\nNo active positions.\n\n_Last updated: {timestamp}_"
+            else:
             # Sort positions by absolute unrealized PNL descending
-            positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
+                positions.sort(key=lambda p: abs(p.unrealizedPnl or 0), reverse=True)
 
-            response_lines = ["📊 *Periodic Positions Report:*"]
-            for p in positions:
-                emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
-                pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
-                margin = None
-                if p.notional is not None and p.leverage and p.leverage > 0:
-                    margin = abs(p.notional) / p.leverage
-                response_lines.append(
-                    f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
-                    f"Entry: {_fmt_price(p.entryPrice)}\n"
-                    f"Mark: {_fmt_price(p.markPrice)}\n"
-                    f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
-                    f"Size: {p.contracts}\n"
-                    f"Liq: {_fmt_price(p.liquidationPrice)}\n"
-                    f"Margin: {_fmt_price(margin)}\n"
-                )
-            response_lines.append(f"\n_Last updated: {timestamp}_")
-            text = "\n".join(response_lines)
+                response_lines = ["📊 *Periodic Positions Report:*"]
+                for p in positions:
+                    emoji = "🟢" if p.side and p.side.lower() == "long" else "🔴"
+                    pnl_emoji = "🟩" if (p.unrealizedPnl or 0) > 0 else "🟥"
+                    margin = None
+                    if p.notional is not None and p.leverage and p.leverage > 0:
+                        margin = abs(p.notional) / p.leverage
+                    response_lines.append(
+                        f"{emoji} *{p.symbol}* ({p.leverage}x)\n"
+                        f"Entry: {_fmt_price(p.entryPrice)}\n"
+                        f"Mark: {_fmt_price(p.markPrice)}\n"
+                        f"PNL: {(p.unrealizedPnl or 0):.3f} {pnl_emoji}\n"
+                        f"Size: {p.contracts}\n"
+                        f"Liq: {_fmt_price(p.liquidationPrice)}\n"
+                        f"Margin: {_fmt_price(margin)}\n"
+                    )
+                response_lines.append(f"\n_Last updated: {timestamp}_")
+                text = "\n".join(response_lines)
 
         if message_id:
             try:
@@ -262,8 +301,10 @@ async def cmd_start(message: types.Message, **kwargs):
     await message.answer(
         "Welcome to the Autotrader Bot! 🚀\n\n"
         "Available commands:\n"
+        "/mode [spot|futures] - View or switch market mode\n"
         "/positions - View active positions\n"
         "/history <N> - View recent closed positions (default 10)\n"
+        "/trades <symbol> [limit] - Spot buy/sell history for a symbol\n"
         "/pnl <days> - View daily PNL history (default 7)\n"
         "/balance - Check account balance\n"
         "/analyze <symbol> <timeframe> [limit] - Request AI analysis\n"
@@ -273,6 +314,48 @@ async def cmd_start(message: types.Message, **kwargs):
         "/closeall - Emergency market close all positions\n",
         reply_markup=keyboard,
     )
+
+
+@dp.message(Command("mode"))
+@auth_required
+async def cmd_mode(message: types.Message, **kwargs):
+    logger.info("Handling /mode command")
+    args = message.text.split()[1:]
+
+    if not args:
+        await message.answer(
+            f"Current mode: *{_current_mode_label()}*\n"
+            "Usage: `/mode spot` or `/mode futures`"
+        )
+        return
+
+    requested_mode = args[0].strip().lower()
+    if requested_mode not in {"spot", "futures"}:
+        await message.answer("⚠️ Mode must be `spot` or `futures`.")
+        return
+
+    if requested_mode == crypto_service.get_market_mode():
+        await message.answer(f"Mode is already *{_current_mode_label()}*.")
+        return
+
+    await crypto_service.set_market_mode(requested_mode)
+
+    global ws_monitor_task, previous_positions_state
+    if ws_monitor_task:
+        ws_monitor_task.cancel()
+        ws_monitor_task = None
+
+    if crypto_service.is_futures_mode():
+        try:
+            initial_positions = await crypto_service.get_positions()
+            previous_positions_state = {p.symbol: p for p in initial_positions}
+        except Exception as e:
+            logger.warning(f"Could not pre-seed positions state after mode switch: {e}")
+        ws_monitor_task = asyncio.create_task(crypto_service.watch_positions_loop(position_change_callback))
+    else:
+        previous_positions_state = {}
+
+    await message.answer(f"✅ Mode switched to *{_current_mode_label()}*.")
 
 
 @dp.callback_query(lambda c: c.data == ASK_AI_CALLBACK)
@@ -382,7 +465,7 @@ async def cmd_alerts(message: types.Message, **kwargs):
                     await message.answer("Usage: `/alerts add <symbol> <condition> <price> [description]`")
                     return
 
-                symbol = args[1].upper()
+                symbol = _normalize_alert_symbol(args[1])
                 condition = args[2]
                 if condition not in ALERT_CONDITIONS:
                     await message.answer("⚠️ Condition must be one of: `>`, `<`, `>=`, `<=`.")
@@ -391,7 +474,7 @@ async def cmd_alerts(message: types.Message, **kwargs):
                 try:
                     price = float(args[3])
                 except ValueError:
-                    await message.answer("⚠️ Please provide a valid numeric price.")
+                    await message.answer("⚠️ Please provide a valid numeric threshold.")
                     return
 
                 description = " ".join(args[4:]).strip() if len(args) > 4 else None
@@ -471,6 +554,21 @@ async def cmd_alerts(message: types.Message, **kwargs):
 async def cmd_positions(message: types.Message, **kwargs):
     logger.info("Handling /positions command")
     try:
+        if crypto_service.is_spot_mode():
+            balances = await crypto_service.get_spot_balances(min_total=0.0)
+            if not balances:
+                await message.answer("No spot assets found.")
+                return
+
+            lines = ["💼 *Spot Wallet Assets:*"]
+            for row in balances[:20]:
+                lines.append(
+                    f"*{row['asset']}*  Total: `{row['total']:.6f}`  "
+                    f"Free: `{row['free']:.6f}`  Used: `{row['used']:.6f}`"
+                )
+            await message.answer("\n".join(lines))
+            return
+
         positions = await crypto_service.get_positions(include_orders=True)
         if not positions:
             await message.answer("No active positions.")
@@ -516,7 +614,10 @@ async def cmd_history(message: types.Message, **kwargs):
             await message.answer("No recent position history found.")
             return
 
-        response_lines = [f"📜 *Recent Closed Positions (Last {len(history)}):*"]
+        if crypto_service.is_spot_mode():
+            response_lines = [f"📜 *Recent Spot Ledger Entries (Last {len(history)}):*"]
+        else:
+            response_lines = [f"📜 *Recent Closed Positions (Last {len(history)}):*"]
         total_pnl = 0.0
 
         from datetime import datetime
@@ -532,10 +633,16 @@ async def cmd_history(message: types.Message, **kwargs):
 
             total_pnl += income
             emoji = "🟩" if income > 0 else ("🟥" if income < 0 else "⬜")
-            response_lines.append(f"{emoji} *{symbol}* : `{income:.3f} {asset}` ({date_str})")
+            label = symbol or "SPOT"
+            response_lines.append(f"{emoji} *{label}* : `{income:.3f} {asset}` ({date_str})")
 
         summary_emoji = "🟩" if total_pnl > 0 else "🟥"
-        response_lines.append(f"\n*Total PNL (Displayed):* `{total_pnl:.3f} USDT` {summary_emoji}")
+        if crypto_service.is_spot_mode():
+            response_lines.append(
+                f"\n*Total Net Flow (Displayed):* `{total_pnl:.3f}` (quote assets only) {summary_emoji}"
+            )
+        else:
+            response_lines.append(f"\n*Total PNL (Displayed):* `{total_pnl:.3f} USDT` {summary_emoji}")
 
         await message.answer("\n".join(response_lines))
     except Exception as e:
@@ -563,22 +670,80 @@ async def cmd_pnl(message: types.Message, **kwargs):
             await message.answer("No PNL history found.")
             return
 
-        response_lines = [f"📅 *Daily PNL History (Last {len(daily_pnl)} days):*"]
+        if crypto_service.is_spot_mode():
+            response_lines = [f"📅 *Daily Spot Net Flow (Last {len(daily_pnl)} days):*"]
+        else:
+            response_lines = [f"📅 *Daily PNL History (Last {len(daily_pnl)} days):*"]
         total_pnl = 0.0
 
         for date_str in sorted(daily_pnl.keys(), reverse=False):
             pnl = daily_pnl[date_str]
             total_pnl += pnl
             emoji = "🟩" if pnl > 0 else ("🟥" if pnl < 0 else "⬜")
-            response_lines.append(f"{emoji} *{date_str}:* `{pnl:.3f} USDT`")
+            suffix = "USDT" if crypto_service.is_futures_mode() else "quote"
+            response_lines.append(f"{emoji} *{date_str}:* `{pnl:.3f} {suffix}`")
 
         summary_emoji = "🟩" if total_pnl > 0 else "🟥"
-        response_lines.append(f"\n*Total Period PNL:* `{total_pnl:.3f} USDT` {summary_emoji}")
+        if crypto_service.is_spot_mode():
+            response_lines.append(f"\n*Total Period Net Flow:* `{total_pnl:.3f}` {summary_emoji}")
+        else:
+            response_lines.append(f"\n*Total Period PNL:* `{total_pnl:.3f} USDT` {summary_emoji}")
 
         await message.answer("\n".join(response_lines))
     except Exception as e:
         logger.error(f"Error fetching daily PNL: {e}")
         await message.answer("⚠️ Error fetching daily PNL.")
+
+
+@dp.message(Command("trades"))
+@auth_required
+async def cmd_trades(message: types.Message, **kwargs):
+    logger.info("Handling /trades command")
+    if crypto_service.is_futures_mode():
+        await message.answer("⚠️ `/trades` is available only in spot mode. Use `/mode spot` first.")
+        return
+
+    args = message.text.split()[1:]
+    if not args:
+        await message.answer("Usage: `/trades <symbol> [limit]`\nExample: `/trades BTC/USDT 20`")
+        return
+
+    symbol = args[0]
+    limit = 20
+    if len(args) > 1:
+        try:
+            limit = max(1, min(100, int(args[1])))
+        except ValueError:
+            await message.answer("⚠️ Limit must be a number.")
+            return
+
+    try:
+        trades = await crypto_service.get_spot_trade_history(symbol=symbol, limit=limit)
+        if not trades:
+            await message.answer(f"No spot trades found for `{symbol}`.")
+            return
+
+        lines = [f"🧾 *Spot Trade History: {trades[0]['symbol']}* (Last {len(trades)})"]
+        for trade in reversed(trades):
+            side = (trade.get("side") or "").lower()
+            emoji = "🟢" if side == "buy" else "🔴"
+            time_ms = trade.get("timestamp") or 0
+            dt = datetime.fromtimestamp(time_ms / 1000).strftime("%Y-%m-%d %H:%M") if time_ms else "N/A"
+            lines.append(
+                f"{emoji} *{side.upper()}*  "
+                f"Qty: `{(trade.get('amount') or 0.0):.6f}`  "
+                f"Price: `{(trade.get('price') or 0.0):.6f}`  "
+                f"Cost: `{(trade.get('cost') or 0.0):.6f}`  "
+                f"({dt})"
+            )
+
+        buy_count = sum(1 for trade in trades if trade.get("side") == "buy")
+        sell_count = sum(1 for trade in trades if trade.get("side") == "sell")
+        lines.append(f"\n*Buy trades:* `{buy_count}`  *Sell trades:* `{sell_count}`")
+        await message.answer("\n".join(lines))
+    except Exception as e:
+        logger.error(f"Error fetching spot trades: {e}")
+        await message.answer("⚠️ Error fetching spot trade history.")
 
 
 @dp.message(Command("balance"))
@@ -613,9 +778,15 @@ async def cmd_chatgpt(message: types.Message, **kwargs):
 
 async def _run_chatgpt_prompt(message: types.Message, prompt: str):
     status_msg = await message.answer("🤖 ChatGPT is thinking...")
+    session_id = f"telegram_chat:{message.chat.id}"
 
     try:
-        response = await chatgpt_service.get_completion(prompt=prompt, disable_history=True)
+        response = await chatgpt_service.get_completion(
+            prompt=prompt,
+            continue_session=True,
+            disable_history=False,
+            session_id=session_id,
+        )
 
         if response.error:
             await status_msg.edit_text(f"⚠️ ChatGPT Error: {response.error}")
@@ -700,6 +871,10 @@ async def cmd_analyze(message: types.Message, **kwargs):
 @auth_required
 async def cmd_closeall(message: types.Message, **kwargs):
     logger.info("Handling /closeall command")
+    if crypto_service.is_spot_mode():
+        await message.answer("⚠️ `/closeall` is only available in futures mode.")
+        return
+
     status_msg = await message.answer("🚨 Initiating emergency market close for all active futures positions...")
 
     try:
@@ -732,18 +907,22 @@ async def start_bot():
         return
 
     try:
-        # Pre-seed the state so we don't alert on existing positions when starting
-        try:
-            initial_positions = await crypto_service.get_positions()
-            global previous_positions_state
-            previous_positions_state = {p.symbol: p for p in initial_positions}
-        except Exception as e:
-            logger.warning(f"Could not pre-seed positions state: {e}")
+        if crypto_service.is_futures_mode():
+            # Pre-seed the state so we don't alert on existing positions when starting
+            try:
+                initial_positions = await crypto_service.get_positions()
+                global previous_positions_state
+                previous_positions_state = {p.symbol: p for p in initial_positions}
+            except Exception as e:
+                logger.warning(f"Could not pre-seed positions state: {e}")
 
-        # Start the WebSocket watcher in the background
-        ws_monitor_task = asyncio.create_task(crypto_service.watch_positions_loop(position_change_callback))
+            # Start the WebSocket watcher in the background
+            ws_monitor_task = asyncio.create_task(crypto_service.watch_positions_loop(position_change_callback))
+        else:
+            logger.info("Spot mode is active. Skipping futures position WebSocket monitor.")
 
         bot = Bot(token=settings.TELEGRAM_BOT_TOKEN, default=DefaultBotProperties(parse_mode="Markdown"))
+        await _broadcast_lifecycle_message("Bot restarted")
 
         # Start DB alert monitoring in background
         db_alert_monitor_task = asyncio.create_task(monitor_database_alerts(bot))
@@ -773,5 +952,6 @@ async def stop_bot():
         db_alert_monitor_task.cancel()
 
     if bot:
+        await _broadcast_lifecycle_message("Bot killed")
         logger.info("Stopping Telegram Bot...")
         await bot.session.close()

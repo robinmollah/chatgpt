@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     BINANCE_REST_MIN_INTERVAL_MS: int = 500
     BINANCE_SHORT_CACHE_TTL_MS: int = 1000
     BINANCE_WS_RECONNECT_MIN_INTERVAL_MS: int = 5000
+    BINANCE_MARKET_MODE: str = "futures"  # futures | spot
 
     # POSTGRES
     POSTGRES_SERVER: str = "localhost"
@@ -59,6 +60,14 @@ class Settings(BaseSettings):
                 return []
             return [x.strip() for x in v.split(",") if x.strip()]
         return v or []
+
+    @field_validator("BINANCE_MARKET_MODE", mode="before")
+    @classmethod
+    def parse_binance_market_mode(cls, v: Any) -> str:
+        mode = str(v or "futures").strip().lower()
+        if mode not in {"futures", "spot"}:
+            raise ValueError("BINANCE_MARKET_MODE must be either 'futures' or 'spot'")
+        return mode
 
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:

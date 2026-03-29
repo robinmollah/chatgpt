@@ -49,9 +49,9 @@ def safe_float(value: Any) -> Optional[float]:
 
 
 class CryptoService:
-    def __init__(self, exchange_id: str = "binanceusdm"):
-        # We explicitly use binanceusdm to avoid mixed spot/margin/futures routing
-        self.exchange_id = exchange_id
+    def __init__(self, exchange_id: Optional[str] = None):
+        self.market_mode = settings.BINANCE_MARKET_MODE
+        self.exchange_id = exchange_id or self._exchange_id_for_mode(self.market_mode)
         # Singleton instance for CCXT REST
         self._exchange: Optional[ccxt.Exchange] = None
         # Singleton instance for CCXT WebSockets
@@ -59,6 +59,58 @@ class CryptoService:
         self._rest_rate_limit_lock = asyncio.Lock()
         self._last_rest_request_at = 0.0
         self._response_cache: Dict[str, tuple[float, Any]] = {}
+
+    def _exchange_id_for_mode(self, mode: str) -> str:
+        return "binance" if mode == "spot" else "binanceusdm"
+
+    def _default_type_for_mode(self) -> str:
+        return "spot" if self.market_mode == "spot" else "future"
+
+    def _normalize_symbol(self, symbol: str) -> str:
+        normalized = symbol.strip().upper()
+        if "/" in normalized:
+            return normalized
+        for quote in ("USDT", "USDC", "BUSD", "BTC", "ETH", "BNB"):
+            if normalized.endswith(quote) and len(normalized) > len(quote):
+                return f"{normalized[: -len(quote)]}/{quote}"
+        return normalized
+
+    def _exchange_options(self) -> Dict[str, Any]:
+        # Prevent CCXT Binance from calling sapi/v1/margin/allPairs during load_markets().
+        # That endpoint is not needed for this app and may timeout in restricted networks.
+        return {
+            "defaultType": self._default_type_for_mode(),
+            "adjustForTimeDifference": True,
+            "recvWindow": 10000,
+            "fetchCurrencies": False,
+        }
+
+    def is_spot_mode(self) -> bool:
+        return self.market_mode == "spot"
+
+    def is_futures_mode(self) -> bool:
+        return self.market_mode == "futures"
+
+    def get_market_mode(self) -> str:
+        return self.market_mode
+
+    async def set_market_mode(self, mode: str) -> None:
+        normalized_mode = str(mode or "").strip().lower()
+        if normalized_mode not in {"futures", "spot"}:
+            raise ValueError("Mode must be one of: futures, spot.")
+
+        if normalized_mode == self.market_mode:
+            return
+
+        await self.close()
+        self.market_mode = normalized_mode
+        self.exchange_id = self._exchange_id_for_mode(normalized_mode)
+        self._response_cache.clear()
+        settings.BINANCE_MARKET_MODE = normalized_mode
+
+    def _require_futures_mode(self, feature_name: str) -> None:
+        if self.is_spot_mode():
+            raise ValueError(f"{feature_name} is available only in futures mode.")
 
     async def _log_binance_call(
         self,
@@ -156,11 +208,7 @@ class CryptoService:
                 "secret": settings.BINANCE_API_SECRET,
                 "enableRateLimit": True,  # Now this actually works across requests
                 "timeout": 30000,
-                "options": {
-                    "defaultType": "future",
-                    "adjustForTimeDifference": True,
-                    "recvWindow": 10000,
-                },
+                "options": self._exchange_options(),
             }
         )
         self._configure_demo_trading(self._exchange)
@@ -182,10 +230,7 @@ class CryptoService:
                 "secret": settings.BINANCE_API_SECRET,
                 "enableRateLimit": True,
                 "timeout": 30000,
-                "options": {
-                    "defaultType": "future",
-                    "adjustForTimeDifference": True,
-                },
+                "options": self._exchange_options(),
             }
         )
         self._configure_demo_trading(self._pro_exchange)
@@ -329,7 +374,83 @@ class CryptoService:
             logger.error(f"CCXT error fetching balance for {asset}: {type(e).__name__}: {str(e)}")
             raise e
 
+    async def get_spot_balances(self, min_total: float = 0.0) -> List[Dict[str, float | str]]:
+        exchange = await self._get_exchange()
+        try:
+            cache_key = f"spot_balances:{min_total}"
+
+            async def fetch():
+                balance = await exchange.fetch_balance()
+                totals = balance.get("total", {})
+                rows: List[Dict[str, float | str]] = []
+                for asset, total in totals.items():
+                    total_float = safe_float(total) or 0.0
+                    if total_float <= min_total:
+                        continue
+                    rows.append(
+                        {
+                            "asset": str(asset),
+                            "total": total_float,
+                            "free": safe_float(balance.get("free", {}).get(asset)) or 0.0,
+                            "used": safe_float(balance.get("used", {}).get(asset)) or 0.0,
+                        }
+                    )
+                rows.sort(key=lambda row: float(row["total"]), reverse=True)
+                return rows
+
+            return await self._rate_limited_rest_call(cache_key, fetch)
+        except ccxt.BaseError as e:
+            logger.error(f"CCXT error fetching spot balances: {type(e).__name__}: {str(e)}")
+            raise e
+
+    async def get_spot_trade_history(self, symbol: str, limit: int = 20) -> List[Dict[str, Any]]:
+        if not symbol:
+            raise ValueError("Symbol is required.")
+        if self.is_futures_mode():
+            raise ValueError("Spot trade history is available only in spot mode.")
+
+        exchange = await self._get_exchange()
+        normalized_symbol = self._normalize_symbol(symbol)
+        bounded_limit = max(1, min(100, int(limit)))
+
+        try:
+            async def fetch():
+                return await exchange.fetch_my_trades(normalized_symbol, limit=bounded_limit)
+
+            trades = await self._rate_limited_rest_call(
+                f"spot_trade_history:{normalized_symbol}:{bounded_limit}",
+                fetch,
+                cache_ttl_ms=0,
+                operation=f"fetch_my_trades symbol={normalized_symbol} limit={bounded_limit}",
+            )
+
+            rows: List[Dict[str, Any]] = []
+            for trade in trades:
+                fee = trade.get("fee") or {}
+                rows.append(
+                    {
+                        "id": str(trade.get("id") or ""),
+                        "symbol": str(trade.get("symbol") or normalized_symbol),
+                        "side": str(trade.get("side") or "").lower(),
+                        "amount": safe_float(trade.get("amount")) or 0.0,
+                        "price": safe_float(trade.get("price")) or 0.0,
+                        "cost": safe_float(trade.get("cost")) or 0.0,
+                        "fee_cost": safe_float(fee.get("cost")),
+                        "fee_currency": fee.get("currency"),
+                        "timestamp": int(trade.get("timestamp")) if trade.get("timestamp") else None,
+                        "datetime": trade.get("datetime"),
+                    }
+                )
+            return rows
+        except ccxt.BaseError as e:
+            logger.error(
+                f"CCXT error fetching spot trade history for {normalized_symbol}: "
+                f"{type(e).__name__}: {str(e)}"
+            )
+            raise e
+
     async def get_funding_rate(self, symbol: str) -> Dict[str, Any]:
+        self._require_futures_mode("Funding rate")
         if not symbol:
             raise ValueError("Symbol is required to fetch funding rate.")
 
@@ -355,6 +476,7 @@ class CryptoService:
             raise e
 
     async def get_open_interest(self, symbol: str) -> Dict[str, Any]:
+        self._require_futures_mode("Open interest")
         if not symbol:
             raise ValueError("Symbol is required to fetch open interest.")
 
@@ -403,6 +525,7 @@ class CryptoService:
             raise e
 
     async def close_all_positions(self) -> List[str]:
+        self._require_futures_mode("Close all positions")
         exchange = await self._get_exchange()
         closed_symbols = []
         try:
@@ -433,6 +556,22 @@ class CryptoService:
     async def get_position_history(self, limit: int = 10) -> List[dict]:
         exchange = await self._get_exchange()
         try:
+            if self.is_spot_mode():
+                async def fetch_spot():
+                    return await exchange.fetch_ledger(limit=limit)
+
+                ledger_rows = await self._rate_limited_rest_call(f"spot_ledger_history:{limit}", fetch_spot)
+                return [
+                    {
+                        "symbol": row.get("symbol"),
+                        "income": row.get("amount"),
+                        "asset": row.get("currency"),
+                        "time": row.get("timestamp"),
+                        "info": row.get("type"),
+                    }
+                    for row in ledger_rows
+                ]
+
             async def fetch():
                 return await exchange.fapiPrivateGetIncome({"incomeType": "REALIZED_PNL", "limit": limit})
 
@@ -444,6 +583,9 @@ class CryptoService:
     async def get_daily_pnl(self, days: int = 7) -> Dict[str, float]:
         """Fetch today's PNL live from Binance and persist earlier daily history in the database."""
         try:
+            if self.is_spot_mode():
+                return await self._fetch_daily_spot_cashflow(days)
+
             binance_daily_pnl = await self._fetch_daily_pnl_from_binance()
             today = datetime.now().date()
             start_day = today - timedelta(days=max(days - 1, 0))
@@ -498,6 +640,7 @@ class CryptoService:
 
     async def _fetch_daily_pnl_from_binance(self) -> Dict[date, float]:
         """Fetch realized PNL from Binance and aggregate it by local calendar day."""
+        self._require_futures_mode("Daily PNL")
         exchange = await self._get_exchange()
         income_history = await self._rate_limited_rest_call(
             "daily_pnl_income:1000",
@@ -514,8 +657,39 @@ class CryptoService:
 
         return daily_pnl
 
+    async def _fetch_daily_spot_cashflow(self, days: int) -> Dict[str, float]:
+        exchange = await self._get_exchange()
+        today = datetime.now().date()
+        start_day = today - timedelta(days=max(days - 1, 0))
+        quote_assets = {"USDT", "USDC", "BUSD"}
+
+        ledger_rows = await self._rate_limited_rest_call(
+            "spot_daily_cashflow:1000",
+            lambda: exchange.fetch_ledger(limit=1000),
+            cache_ttl_ms=5000,
+        )
+
+        daily_cashflow: Dict[date, float] = {
+            start_day + timedelta(days=offset): 0.0 for offset in range(days)
+        }
+        for row in ledger_rows:
+            currency = str(row.get("currency") or "").upper()
+            if currency not in quote_assets:
+                continue
+            timestamp = row.get("timestamp")
+            if not timestamp:
+                continue
+            trade_day = datetime.fromtimestamp(int(timestamp) / 1000).date()
+            if trade_day < start_day or trade_day > today:
+                continue
+            daily_cashflow[trade_day] = daily_cashflow.get(trade_day, 0.0) + (safe_float(row.get("amount")) or 0.0)
+
+        ordered_days = [start_day + timedelta(days=offset) for offset in range(days)]
+        return {day.isoformat(): daily_cashflow.get(day, 0.0) for day in ordered_days}
+
     async def sync_historical_daily_pnl(self, binance_daily_pnl: Optional[Dict[date, float]] = None) -> None:
         """Persist every daily PNL entry before today so historical data lives in the database."""
+        self._require_futures_mode("Historical daily PNL sync")
         if binance_daily_pnl is None:
             binance_daily_pnl = await self._fetch_daily_pnl_from_binance()
 
@@ -544,6 +718,8 @@ class CryptoService:
                 raise
 
     async def get_positions(self, symbols: Optional[List[str]] = None, include_orders: bool = False) -> List[Position]:
+        if self.is_spot_mode():
+            return []
         exchange = await self._get_exchange()
         try:
             normalized_symbols = sorted(symbols or [])
@@ -605,6 +781,8 @@ class CryptoService:
 
     async def get_active_position(self, symbol: str) -> Optional[Position]:
         """Fetch a single active position by symbol, if it still exists on Binance."""
+        if self.is_spot_mode():
+            return None
         positions = await self.get_positions(symbols=[symbol])
         for position in positions:
             if position.symbol == symbol:
@@ -616,6 +794,7 @@ class CryptoService:
         Long-running background task that uses WebSockets to listen for position updates.
         When an update is pushed from Binance, it yields the list of positions to the callback.
         """
+        self._require_futures_mode("Position WebSocket monitor")
         exchange = await self._get_pro_exchange()
         consecutive_errors = 0
         is_disconnected = False
