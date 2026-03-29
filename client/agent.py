@@ -193,15 +193,16 @@ class ChatAgent:
         messages = await self.session_store.load(session_id) if continue_session and not disable_history else []
         messages.append(ChatMessage(role="user", content=self._prepare_prompt_attachments(prompt, attachments)))
 
-        access_token = await self.auth_provider.get_access_token()
-        account_id = await self.auth_provider.get_account_id()
+        headers = await self.auth_provider.get_headers()
+        if "Authorization" not in headers:
+            access_token = await self.auth_provider.get_access_token()
+            headers["Authorization"] = f"Bearer {access_token}"
 
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "OpenAI-Beta": "responses=experimental",
-        }
-        if account_id:
-            headers["Chatgpt-Account-Id"] = account_id
+        if "chatgpt.com/backend-api" in self.config.api_url:
+            headers.setdefault("OpenAI-Beta", "responses=experimental")
+            account_id = await self.auth_provider.get_account_id()
+            if account_id:
+                headers["Chatgpt-Account-Id"] = account_id
 
         async with httpx.AsyncClient() as client:
             current_input: List[Dict[str, Any]] = self._build_input_messages(messages)

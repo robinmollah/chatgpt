@@ -2,6 +2,7 @@
 
 Reusable Python package to run ChatGPT with:
 - OAuth-first authentication
+- API-key authentication (OpenAI and Kimi)
 - Strict tool-calling (`function` tools)
 - Pluggable session/auth persistence
 - Optional Telegram adapter hooks
@@ -119,6 +120,24 @@ print(response.text)
 print(response.tool_calls)
 ```
 
+### API-key auth quick start (OpenAI/Kimi)
+
+```python
+from chatgpt_agent.auth import ApiKeyAuthProvider
+from chatgpt_agent.client import ChatAgent
+from chatgpt_agent.storage import InMemorySessionStore
+from chatgpt_agent.types import AgentConfig
+
+agent = ChatAgent(
+    config=AgentConfig(
+        model="gpt-4.1-mini",
+        api_url="https://api.openai.com/v1/responses",
+    ),
+    auth_provider=ApiKeyAuthProvider(api_key="YOUR_OPENAI_OR_KIMI_KEY"),
+    session_store=InMemorySessionStore(),
+)
+```
+
 ## Core API
 
 ### Config and response
@@ -134,6 +153,7 @@ print(response.tool_calls)
 
 - `AuthProvider` interface
 - `OAuthBrowserAuthProvider`
+- `ApiKeyAuthProvider`
 
 ### Tools
 
@@ -272,12 +292,47 @@ chatgpt --no-history "One-off prompt"
 Important options:
 
 - `--model` (default: `gpt-5.3-codex`)
-- `--api-url` (default: ChatGPT codex responses endpoint)
+- `--auth-mode` (`oauth`, `openai`, `kimi`)
+- `--api-key` (for `openai`/`kimi` mode)
+- `--api-url` (optional override; default is mode-specific)
 - `--client-id`
 - `--auth-url`
 - `--token-url`
 - `--redirect-uri`
 - `--callback-host`
+
+### Auth modes and env vars
+
+`oauth` mode (default, ChatGPT backend):
+- Default API URL: `https://chatgpt.com/backend-api/codex/responses`
+- Uses browser OAuth flow and token persistence.
+
+`openai` mode:
+- Default API URL: `https://api.openai.com/v1/responses`
+- API key lookup order:
+  1. `--api-key`
+  2. `CHATGPT_AGENT_OPENAI_API_KEY`
+  3. `OPENAI_API_KEY`
+  4. `CHATGPT_AGENT_API_KEY`
+
+`kimi` mode:
+- Default API URL: `https://api.moonshot.cn/v1/responses`
+- API key lookup order:
+  1. `--api-key`
+  2. `CHATGPT_AGENT_KIMI_API_KEY`
+  3. `KIMI_API_KEY`
+  4. `MOONSHOT_API_KEY`
+  5. `CHATGPT_AGENT_API_KEY`
+
+Examples:
+
+```bash
+OPENAI_API_KEY=sk-... chatgpt --auth-mode openai --model gpt-4.1-mini "Say hi"
+```
+
+```bash
+KIMI_API_KEY=km-... chatgpt --auth-mode kimi --model kimi-k2 "Summarize this market move"
+```
 - `--callback-port`
 
 Environment variable overrides:

@@ -4,15 +4,73 @@ import os
 import sys
 from pathlib import Path
 
-from chatgpt_agent.auth import OAuthBrowserAuthProvider
+from chatgpt_agent.auth import ApiKeyAuthProvider, OAuthBrowserAuthProvider
 from chatgpt_agent.client import ChatAgent
 from chatgpt_agent.storage import JsonFileAuthStore, JsonFileSessionStore
+from chatgpt_agent.storage.base import AuthStore
 from chatgpt_agent.tools import ToolRegistry
 from chatgpt_agent.types import AgentConfig
+
+OPENAI_RESPONSES_API_URL = "https://api.openai.com/v1/responses"
+KIMI_RESPONSES_API_URL = "https://api.moonshot.cn/v1/responses"
+CODEX_RESPONSES_API_URL = "https://chatgpt.com/backend-api/codex/responses"
 
 
 def _default_config_dir() -> Path:
     return Path(os.environ.get("CHATGPT_AGENT_CONFIG_DIR", "~/.chatgpt-agent")).expanduser()
+
+
+def _resolve_api_key(auth_mode: str, explicit_api_key: str | None) -> str:
+    if explicit_api_key:
+        return explicit_api_key.strip()
+
+    if auth_mode == "openai":
+        return (
+            os.environ.get("CHATGPT_AGENT_OPENAI_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("CHATGPT_AGENT_API_KEY")
+            or ""
+        ).strip()
+
+    if auth_mode == "kimi":
+        return (
+            os.environ.get("CHATGPT_AGENT_KIMI_API_KEY")
+            or os.environ.get("KIMI_API_KEY")
+            or os.environ.get("MOONSHOT_API_KEY")
+            or os.environ.get("CHATGPT_AGENT_API_KEY")
+            or ""
+        ).strip()
+
+    return (os.environ.get("CHATGPT_AGENT_API_KEY") or "").strip()
+
+
+def _resolve_api_url(auth_mode: str, explicit_api_url: str | None) -> str:
+    if explicit_api_url:
+        return explicit_api_url
+
+    if auth_mode == "openai":
+        return OPENAI_RESPONSES_API_URL
+    if auth_mode == "kimi":
+        return KIMI_RESPONSES_API_URL
+    return CODEX_RESPONSES_API_URL
+
+
+def _build_auth_provider(args: argparse.Namespace, auth_store: AuthStore):
+    if args.auth_mode == "oauth":
+        return OAuthBrowserAuthProvider(
+            client_id=args.client_id,
+            auth_url=args.auth_url,
+            token_url=args.token_url,
+            redirect_uri=args.redirect_uri,
+            callback_host=args.callback_host,
+            callback_port=args.callback_port,
+            auth_store=auth_store,
+        )
+
+    api_key = _resolve_api_key(args.auth_mode, args.api_key)
+    if not api_key:
+        raise ValueError(f"API key is required for auth mode '{args.auth_mode}'.")
+    return ApiKeyAuthProvider(api_key=api_key)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -23,9 +81,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-history", action="store_true", help="Disable history persistence for this run.")
     parser.add_argument("--model", default=os.environ.get("CHATGPT_AGENT_MODEL", "gpt-5.3-codex"), help="Model name.")
     parser.add_argument(
+        "--auth-mode",
+        choices=["oauth", "openai", "kimi"],
+        default=os.environ.get("CHATGPT_AGENT_AUTH_MODE", "oauth"),
+        help="Authentication mode. Use oauth for ChatGPT backend, openai/kimi for API-key auth.",
+    )
+    parser.add_argument(
         "--api-url",
-        default=os.environ.get("CHATGPT_AGENT_API_URL", "https://chatgpt.com/backend-api/codex/responses"),
-        help="Responses API URL.",
+        default=os.environ.get("CHATGPT_AGENT_API_URL"),
+        help="Responses API URL. If omitted, defaults per auth-mode.",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("CHATGPT_AGENT_API_KEY"),
+        help="API key for openai/kimi auth modes. You can also use mode-specific env vars.",
     )
     parser.add_argument(
         "--redirect-uri",
@@ -73,18 +142,11 @@ async def _run(args: argparse.Namespace) -> int:
     auth_store = JsonFileAuthStore(str(config_dir / "auth.json"))
     session_store = JsonFileSessionStore(str(config_dir / "sessions.json"))
 
-    auth_provider = OAuthBrowserAuthProvider(
-        client_id=args.client_id,
-        auth_url=args.auth_url,
-        token_url=args.token_url,
-        redirect_uri=args.redirect_uri,
-        callback_host=args.callback_host,
-        callback_port=args.callback_port,
-        auth_store=auth_store,
-    )
+    auth_provider = _build_auth_provider(args, auth_store)
+    api_url = _resolve_api_url(args.auth_mode, args.api_url)
 
     agent = ChatAgent(
-        config=AgentConfig(model=args.model, api_url=args.api_url),
+        config=AgentConfig(model=args.model, api_url=api_url),
         auth_provider=auth_provider,
         session_store=session_store,
         tool_registry=ToolRegistry(),
