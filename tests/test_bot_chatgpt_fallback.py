@@ -11,6 +11,7 @@ async def test_plain_text_is_forwarded_to_chatgpt():
     message = AsyncMock()
     message.text = "What is BTC price now?"
     message.from_user.id = 123
+    message.chat.id = 123
 
     status_message = AsyncMock()
     message.answer = AsyncMock(return_value=status_message)
@@ -27,7 +28,12 @@ async def test_plain_text_is_forwarded_to_chatgpt():
         mock_settings.TELEGRAM_CHAT_IDS = ["123"]
         await handle_plain_text_as_chatgpt(message)
 
-    completion_mock.assert_awaited_once_with(prompt="What is BTC price now?", disable_history=True)
+    completion_mock.assert_awaited_once_with(
+        prompt="What is BTC price now?",
+        continue_session=True,
+        disable_history=False,
+        session_id="telegram_chat:123",
+    )
     status_message.edit_text.assert_awaited_once_with("BTC is 70000.")
 
 

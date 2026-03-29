@@ -131,7 +131,7 @@ class ChatGPTService:
     def __init__(self):
         self.config_dir = Path(settings.OPENAI_CODEX_CONFIG_DIR).expanduser()
         self.creds_file = self.config_dir / "auth.json"
-        self._runtime_history: List[ChatMessage] = []
+        self._runtime_histories: Dict[str, List[ChatMessage]] = {}
         self.oauth_manager = OAuthManager()
         self._ensure_config_dir()
 
@@ -236,16 +236,38 @@ class ChatGPTService:
         content.append(ContentItem(type="text", text=prompt))
         return content
 
-    def _load_history(self, continue_session: bool, disable_history: bool) -> List[ChatMessage]:
+    def _load_history(self, continue_session: bool, disable_history: bool, session_id: str) -> List[ChatMessage]:
         if not disable_history and continue_session:
-            return [ChatMessage(**m.model_dump()) for m in self._runtime_history]
+            history = self._runtime_histories.get(session_id, [])
+            return [ChatMessage(**m.model_dump()) for m in history]
         return []
 
-    def _save_history(self, messages: List[ChatMessage], disable_history: bool):
+    def _save_history(self, messages: List[ChatMessage], disable_history: bool, session_id: str):
         if disable_history:
-            self._runtime_history = []
             return
-        self._runtime_history = [ChatMessage(**m.model_dump()) for m in messages]
+        self._runtime_histories[session_id] = [ChatMessage(**m.model_dump()) for m in messages]
+
+    def _build_input_messages(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+        input_messages: List[Dict[str, Any]] = []
+        for msg in messages:
+            content_items = []
+            text_item_type = "output_text" if msg.role == "assistant" else "input_text"
+
+            if isinstance(msg.content, str):
+                content_items.append({"type": text_item_type, "text": msg.content})
+            else:
+                for item in msg.content:
+                    if item.type == "text":
+                        content_items.append({"type": text_item_type, "text": item.text})
+                    elif item.type == "image":
+                        # Input images are only valid for user turns.
+                        if msg.role == "assistant":
+                            continue
+                        content_items.append({"type": "input_image", "data": item.data, "mimeType": item.mimeType})
+
+            input_messages.append({"role": msg.role, "content": content_items})
+
+        return input_messages
 
     def _extract_account_id(self, access_token: str) -> Optional[str]:
         try:
@@ -275,9 +297,10 @@ class ChatGPTService:
         input_payload: List[Dict[str, Any]] | str,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        sanitized_input_payload = self._sanitize_input_payload(input_payload)
         payload: Dict[str, Any] = {
             "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
-            "input": input_payload,
+            "input": sanitized_input_payload,
             "instructions": "You are a helpful AI assistant. Use tools when needed to answer correctly.",
             "store": False,
             "stream": True,
@@ -330,6 +353,28 @@ class ChatGPTService:
                 completed_response["output_text"] = "".join(output_text_deltas)
 
             return completed_response
+
+    def _sanitize_input_payload(self, input_payload: List[Dict[str, Any]] | str) -> List[Dict[str, Any]] | str:
+        if not isinstance(input_payload, list):
+            return input_payload
+
+        sanitized: List[Dict[str, Any]] = []
+        for item in input_payload:
+            role = item.get("role")
+            content = item.get("content")
+            if role != "assistant" or not isinstance(content, list):
+                sanitized.append(item)
+                continue
+
+            normalized_content: List[Dict[str, Any]] = []
+            for content_item in content:
+                if content_item.get("type") == "input_text":
+                    normalized_content.append({**content_item, "type": "output_text"})
+                else:
+                    normalized_content.append(content_item)
+
+            sanitized.append({**item, "content": normalized_content})
+        return sanitized
 
     async def _extract_tool_outputs(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:
         tool_outputs: List[Dict[str, Any]] = []
@@ -412,31 +457,18 @@ class ChatGPTService:
         file_path: Optional[str] = None,
         continue_session: bool = False,
         disable_history: bool = False,
+        session_id: str = "default",
     ) -> ChatCompletionResponse:
         auth = await self._load_auth()
         access_token = await self.get_authenticated_client(auth)
         account_id = self._extract_account_id(access_token)
 
         user_content = self._prepare_user_content(prompt, file_path)
-        messages = self._load_history(continue_session, disable_history)
+        messages = self._load_history(continue_session, disable_history, session_id)
 
         messages.append(ChatMessage(role="user", content=user_content))
 
-        # Build the 'input' list for the Responses API
-        # Each message needs role and content. Content is a list of items.
-        input_messages = []
-        for msg in messages:
-            content_items = []
-            if isinstance(msg.content, str):
-                content_items.append({"type": "input_text", "text": msg.content})
-            else:
-                for item in msg.content:
-                    if item.type == "text":
-                        content_items.append({"type": "input_text", "text": item.text})
-                    elif item.type == "image":
-                        content_items.append({"type": "input_image", "data": item.data, "mimeType": item.mimeType})
-
-            input_messages.append({"role": msg.role, "content": content_items})
+        input_messages = self._build_input_messages(messages)
 
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -463,7 +495,7 @@ class ChatGPTService:
 
                 response_content = [ContentItem(type="text", text=full_content)]
                 messages.append(ChatMessage(role="assistant", content=response_content))
-                self._save_history(messages, disable_history)
+                self._save_history(messages, disable_history, session_id)
                 return ChatCompletionResponse(content=response_content)
 
             return ChatCompletionResponse(content=[], error="AI Error: Tool calling exceeded maximum iterations.")
