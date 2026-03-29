@@ -23,6 +23,19 @@ Reusable Python package to run ChatGPT with:
 pip install "git+ssh://git@github.com/robinmollah/chatgpt.git"
 ```
 
+### Homebrew (CLI)
+
+```bash
+brew tap robinmollah/chatgpt git@github.com:robinmollah/chatgpt.git
+brew install --HEAD robinmollah/chatgpt/chatgpt
+```
+
+After install, CLI command:
+
+```bash
+chatgpt "Hello from Homebrew"
+```
+
 ### From local path
 
 ```bash
@@ -234,3 +247,47 @@ async def cmd_chatgpt(message: types.Message):
 - Wrap `agent.complete(...)` in your bot/API error boundary.
 - Log raw exceptions server-side.
 - Return user-safe messages at the transport layer.
+
+## CLI usage (`chatgpt`)
+
+The package installs a CLI entrypoint named `chatgpt`.
+
+```bash
+chatgpt "Summarize BTC market structure."
+```
+
+Pipe mode:
+
+```bash
+echo "What is 12 + 7?" | chatgpt
+```
+
+Session options:
+
+```bash
+chatgpt -s my-session -c "Continue from previous context"
+chatgpt --no-history "One-off prompt"
+```
+
+Important options:
+
+- `--model` (default: `gpt-5.3-codex`)
+- `--api-url` (default: ChatGPT codex responses endpoint)
+- `--client-id`
+- `--auth-url`
+- `--token-url`
+- `--redirect-uri`
+- `--callback-host`
+- `--callback-port`
+
+Environment variable overrides:
+
+- `CHATGPT_AGENT_CONFIG_DIR` (default: `~/.chatgpt-agent`)
+- `CHATGPT_AGENT_MODEL`
+- `CHATGPT_AGENT_API_URL`
+- `CHATGPT_AGENT_CLIENT_ID`
+- `CHATGPT_AGENT_AUTH_URL`
+- `CHATGPT_AGENT_TOKEN_URL`
+- `CHATGPT_AGENT_REDIRECT_URI`
+- `CHATGPT_AGENT_CALLBACK_HOST`
+- `CHATGPT_AGENT_CALLBACK_PORT`

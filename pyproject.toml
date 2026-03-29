@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatgpt-agent"
+version = "0.1.0"
+description = "Reusable ChatGPT agent with OAuth, tool-calling, and Telegram adapter hooks."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Robin Mollah" }]
+dependencies = [
+  "httpx>=0.27.0",
+  "pydantic>=2.7.0",
+]
+
+[project.scripts]
+chatgpt = "chatgpt_agent.cli:main"
+
+[tool.setuptools]
+packages = [
+  "chatgpt_agent",
+  "chatgpt_agent.auth",
+  "chatgpt_agent.client",
+  "chatgpt_agent.integrations",
+  "chatgpt_agent.integrations.telegram",
+  "chatgpt_agent.storage",
+  "chatgpt_agent.tools",
+  "chatgpt_agent.types",
+]
+
+[tool.setuptools.package-dir]
+"chatgpt_agent" = "."
+"chatgpt_agent.auth" = "auth"
+"chatgpt_agent.client" = "client"
+"chatgpt_agent.integrations" = "integrations"
+"chatgpt_agent.integrations.telegram" = "integrations/telegram"
+"chatgpt_agent.storage" = "storage"
+"chatgpt_agent.tools" = "tools"
+"chatgpt_agent.types" = "types"
