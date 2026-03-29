@@ -1,5 +1,9 @@
 [tool.poetry]
-package-mode = false
+package-mode = true
+packages = [
+    { include = "app", from = "src" },
+    { include = "chatgpt_agent", from = "src" }
+]
 
 [project]
 name = "autotrader-backend"
@@ -52,3 +56,9 @@ known-first-party = ["app"]
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.pyright]
+typeCheckingMode = "basic"
+extraPaths = ["src"]
+venvPath = "/Users/robinmollah/Library/Caches/pypoetry/virtualenvs"
+venv = "autotrader-backend-CLNRs2ZZ-py3.12"

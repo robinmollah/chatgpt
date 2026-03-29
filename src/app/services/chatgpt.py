@@ -26,6 +26,13 @@ from app.core.logging import logger
 from app.core.redis import redis_client
 from app.schemas.chatgpt import ChatCompletionResponse, ChatMessage, ContentItem
 from app.services.chatgpt_tools import execute_tool, get_tool_schemas
+from chatgpt_agent import AgentConfig
+from chatgpt_agent.auth import AuthProvider
+from chatgpt_agent.client import ChatAgent
+from chatgpt_agent.storage import SessionStore
+from chatgpt_agent.tools import ToolContext, ToolRegistry, ToolSpec
+from chatgpt_agent.types import ChatContentItem as AgentChatContentItem
+from chatgpt_agent.types import ChatMessage as AgentChatMessage
 
 
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
@@ -62,7 +69,6 @@ class OAuthManager:
     async def login(self) -> Dict[str, Any]:
         code_verifier, code_challenge = self._generate_pkce()
         state = secrets.token_urlsafe(16)
-
         params = {
             "client_id": self.client_id,
             "response_type": "code",
@@ -76,28 +82,20 @@ class OAuthManager:
         }
 
         auth_url = f"{self.auth_url}?{urlencode(params)}"
-
         logger.info("Opening browser for authentication...")
         logger.info(f"If it doesn't open automatically, please visit: {auth_url}")
         webbrowser.open(auth_url)
 
         callback_address = (settings.OPENAI_CODEX_CALLBACK_BIND_HOST, settings.OPENAI_CODEX_CALLBACK_PORT)
-        logger.info(
-            f"Waiting for OAuth callback on http://{callback_address[0]}:{callback_address[1]}/auth/callback "
-            f"(redirect URI: {self.redirect_uri})"
-        )
         server = HTTPServer(callback_address, OAuthCallbackHandler)
         server.auth_code = None
         server.received_state = None
 
-        # Wait for callback
         while not server.auth_code:
             await asyncio.to_thread(server.handle_request)
 
         if server.received_state != state:
             raise ValueError("Invalid OAuth state: CSRF protection triggered.")
-
-        auth_code = server.auth_code
 
         async with httpx.AsyncClient() as client:
             resp = await client.post(
@@ -105,7 +103,7 @@ class OAuthManager:
                 data={
                     "client_id": self.client_id,
                     "grant_type": "authorization_code",
-                    "code": auth_code,
+                    "code": server.auth_code,
                     "redirect_uri": self.redirect_uri,
                     "code_verifier": code_verifier,
                 },
@@ -127,6 +125,86 @@ class OAuthManager:
             return resp.json()
 
 
+class _LegacySessionStore(SessionStore):
+    def __init__(self, service: "ChatGPTService"):
+        self._service = service
+
+    async def load(self, session_id: str) -> List[AgentChatMessage]:
+        messages = self._service._runtime_histories.get(session_id, [])
+        result: List[AgentChatMessage] = []
+        for msg in messages:
+            if isinstance(msg.content, str):
+                result.append(AgentChatMessage(role=msg.role, content=msg.content))
+                continue
+            result.append(
+                AgentChatMessage(
+                    role=msg.role,
+                    content=[
+                        AgentChatContentItem(type=item.type, text=item.text, data=item.data, mimeType=item.mimeType)
+                        for item in msg.content
+                    ],
+                )
+            )
+        return result
+
+    async def save(self, session_id: str, messages: List[AgentChatMessage]) -> None:
+        converted: List[ChatMessage] = []
+        for msg in messages:
+            if isinstance(msg.content, str):
+                converted.append(ChatMessage(role=msg.role, content=msg.content))
+                continue
+            converted.append(
+                ChatMessage(
+                    role=msg.role,
+                    content=[
+                        ContentItem(type=item.type, text=item.text, data=item.data, mimeType=item.mimeType)
+                        for item in msg.content
+                    ],
+                )
+            )
+        self._service._runtime_histories[session_id] = converted
+
+    async def clear(self, session_id: str) -> None:
+        self._service._runtime_histories.pop(session_id, None)
+
+
+class _LegacyOAuthProvider(AuthProvider):
+    def __init__(self, service: "ChatGPTService"):
+        self._service = service
+
+    async def get_access_token(self) -> str:
+        auth = await self._service._load_auth()
+        oauth_data = auth.get("openai-codex")
+        if not oauth_data:
+            creds = await self._service.oauth_manager.login()
+            auth["openai-codex"] = {"type": "oauth", **creds}
+            await self._service._save_auth(auth)
+            return creds["access_token"]
+
+        access_token = oauth_data.get("access_token")
+        if self._service._is_access_token_valid(access_token):
+            return access_token
+
+        refresh_token = oauth_data.get("refresh_token")
+        if refresh_token:
+            try:
+                oauth = await self._service.oauth_manager.refresh_token(refresh_token)
+                auth["openai-codex"] = {"type": "oauth", **oauth}
+                await self._service._save_auth(auth)
+                return oauth["access_token"]
+            except Exception as e:
+                logger.warning(f"Refresh token failed, falling back to full OAuth login: {e}")
+
+        creds = await self._service.oauth_manager.login()
+        auth["openai-codex"] = {"type": "oauth", **creds}
+        await self._service._save_auth(auth)
+        return creds["access_token"]
+
+    async def get_account_id(self) -> Optional[str]:
+        token = await self.get_access_token()
+        return self._service._extract_account_id(token)
+
+
 class ChatGPTService:
     def __init__(self):
         self.config_dir = Path(settings.OPENAI_CODEX_CONFIG_DIR).expanduser()
@@ -134,6 +212,43 @@ class ChatGPTService:
         self._runtime_histories: Dict[str, List[ChatMessage]] = {}
         self.oauth_manager = OAuthManager()
         self._ensure_config_dir()
+
+        self._tool_registry = ToolRegistry(self._build_tool_specs())
+        self._agent = ChatAgent(
+            config=AgentConfig(
+                model=settings.OPENAI_CODEX_DEFAULT_MODEL,
+                api_url=settings.OPENAI_CODEX_API_URL,
+                timeout_seconds=60.0,
+                max_tool_rounds=5,
+                instructions="You are a helpful AI assistant. Use tools when needed to answer correctly.",
+                stream_enabled=True,
+            ),
+            auth_provider=_LegacyOAuthProvider(self),
+            session_store=_LegacySessionStore(self),
+            tool_registry=self._tool_registry,
+        )
+
+    def _build_tool_specs(self) -> List[ToolSpec]:
+        specs: List[ToolSpec] = []
+        for schema in get_tool_schemas():
+            parameters = schema.get("parameters", {})
+            description = schema.get("description", "")
+            name = schema.get("name", "")
+            strict = schema.get("strict", True)
+
+            async def handler(args: Dict[str, Any], _context: ToolContext, tool_name: str = name) -> Any:
+                return await execute_tool(tool_name, args)
+
+            specs.append(
+                ToolSpec(
+                    name=name,
+                    description=description,
+                    parameters=parameters,
+                    handler=handler,
+                    strict=strict,
+                )
+            )
+        return specs
 
     def _ensure_config_dir(self):
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -175,7 +290,6 @@ class ChatGPTService:
                 return True
             return int(exp) > int(time.time()) + skew_seconds
         except Exception:
-            # If token isn't a JWT or can't be decoded, avoid forcing OAuth re-login eagerly.
             return True
 
     async def get_authenticated_client(self, auth: Dict[str, Any]) -> str:
@@ -197,7 +311,6 @@ class ChatGPTService:
             await self._save_auth(auth)
             return creds["access_token"]
 
-        # Refresh only when access token appears expired.
         try:
             oauth = await self.oauth_manager.refresh_token(refresh_token)
             auth["openai-codex"] = {"type": "oauth", **oauth}
@@ -210,32 +323,17 @@ class ChatGPTService:
             await self._save_auth(auth)
             return creds["access_token"]
 
-    def _prepare_user_content(self, prompt: str, file_path: Optional[str] = None) -> List[ContentItem]:
-        content = []
-        if file_path:
-            path = Path(file_path)
-            if not path.exists():
-                raise FileNotFoundError(f"File not found at {file_path}")
+    def _extract_account_id(self, access_token: str) -> Optional[str]:
+        try:
+            payload_b64 = access_token.split(".")[1]
+            padding = "=" * (4 - len(payload_b64) % 4)
+            payload_json = base64.b64decode(payload_b64 + padding).decode()
+            payload = json.loads(payload_json)
+            return payload.get("account_id")
+        except Exception:
+            return None
 
-            ext = path.suffix.lower()
-            image_extensions = {
-                ".png": "image/png",
-                ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg",
-                ".webp": "image/webp",
-                ".gif": "image/gif",
-            }
-
-            if ext in image_extensions:
-                data = base64.b64encode(path.read_bytes()).decode()
-                content.append(ContentItem(type="image", data=data, mimeType=image_extensions[ext]))
-            else:
-                text = path.read_text()
-                content.append(ContentItem(type="text", text=f"File: {file_path}\n\n{text}"))
-
-        content.append(ContentItem(type="text", text=prompt))
-        return content
-
+    # Backward-compatible helper methods used in tests.
     def _load_history(self, continue_session: bool, disable_history: bool, session_id: str) -> List[ChatMessage]:
         if not disable_history and continue_session:
             history = self._runtime_histories.get(session_id, [])
@@ -252,7 +350,6 @@ class ChatGPTService:
         for msg in messages:
             content_items = []
             text_item_type = "output_text" if msg.role == "assistant" else "input_text"
-
             if isinstance(msg.content, str):
                 content_items.append({"type": text_item_type, "text": msg.content})
             else:
@@ -260,29 +357,17 @@ class ChatGPTService:
                     if item.type == "text":
                         content_items.append({"type": text_item_type, "text": item.text})
                     elif item.type == "image":
-                        # Input images are only valid for user turns.
                         if msg.role == "assistant":
                             continue
                         content_items.append({"type": "input_image", "data": item.data, "mimeType": item.mimeType})
-
             input_messages.append({"role": msg.role, "content": content_items})
-
         return input_messages
 
-    def _extract_account_id(self, access_token: str) -> Optional[str]:
-        try:
-            # JWT parts: header.payload.signature
-            payload_b64 = access_token.split(".")[1]
-            # Add padding if needed
-            padding = "=" * (4 - len(payload_b64) % 4)
-            payload_json = base64.b64decode(payload_b64 + padding).decode()
-            payload = json.loads(payload_json)
-            return payload.get("account_id")
-        except Exception:
-            return None
+    def _sanitize_input_payload(self, input_payload: List[Dict[str, Any]] | str) -> List[Dict[str, Any]] | str:
+        return self._agent._sanitize_input_payload(input_payload)
 
     def _get_tools(self) -> List[Dict[str, Any]]:
-        return get_tool_schemas()
+        return self._tool_registry.list_schemas()
 
     async def _call_function(self, name: str, args: Dict[str, Any]) -> Any:
         return await execute_tool(name, args)
@@ -290,136 +375,7 @@ class ChatGPTService:
     async def _manage_alerts(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return await execute_tool("manage_alerts", args)
 
-    async def _create_response(
-        self,
-        client: httpx.AsyncClient,
-        headers: Dict[str, str],
-        input_payload: List[Dict[str, Any]] | str,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        sanitized_input_payload = self._sanitize_input_payload(input_payload)
-        payload: Dict[str, Any] = {
-            "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
-            "input": sanitized_input_payload,
-            "instructions": "You are a helpful AI assistant. Use tools when needed to answer correctly.",
-            "store": False,
-            "stream": True,
-            "text": {"verbosity": "medium"},
-            "reasoning": {"effort": "medium", "summary": "concise"},
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        async with client.stream(
-            "POST",
-            settings.OPENAI_CODEX_API_URL,
-            headers=headers,
-            json=payload,
-            timeout=60.0,
-        ) as resp:
-            if resp.status_code != 200:
-                error_text = await resp.aread()
-                raise ValueError(f"AI Error: {error_text.decode()}")
-
-            completed_response: Optional[Dict[str, Any]] = None
-            output_text_deltas: List[str] = []
-
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
-                    break
-
-                try:
-                    data = json.loads(data_str)
-                except Exception:
-                    continue
-
-                msg_type = data.get("type")
-                if msg_type == "response.output_text.delta":
-                    output_text_deltas.append(data.get("delta", ""))
-                elif msg_type == "response.completed":
-                    completed_response = data.get("response", {})
-
-            if completed_response is None:
-                if output_text_deltas:
-                    return {"output_text": "".join(output_text_deltas), "output": []}
-                raise ValueError("AI Error: No completed response received from stream.")
-
-            if output_text_deltas and not completed_response.get("output_text"):
-                completed_response["output_text"] = "".join(output_text_deltas)
-
-            return completed_response
-
-    def _sanitize_input_payload(self, input_payload: List[Dict[str, Any]] | str) -> List[Dict[str, Any]] | str:
-        if not isinstance(input_payload, list):
-            return input_payload
-
-        sanitized: List[Dict[str, Any]] = []
-        for item in input_payload:
-            role = item.get("role")
-            content = item.get("content")
-            if role != "assistant" or not isinstance(content, list):
-                sanitized.append(item)
-                continue
-
-            normalized_content: List[Dict[str, Any]] = []
-            for content_item in content:
-                if content_item.get("type") == "input_text":
-                    normalized_content.append({**content_item, "type": "output_text"})
-                else:
-                    normalized_content.append(content_item)
-
-            sanitized.append({**item, "content": normalized_content})
-        return sanitized
-
-    async def _extract_tool_outputs(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:
-        tool_outputs: List[Dict[str, Any]] = []
-        for item in response.get("output", []):
-            if item.get("type") != "function_call":
-                continue
-
-            args = json.loads(item.get("arguments", "{}"))
-            result = await self._call_function(item["name"], args)
-            tool_outputs.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": item["call_id"],
-                    "output": json.dumps({"result": result}),
-                }
-            )
-        return tool_outputs
-
-    def _build_tool_followup_input(
-        self, response: Dict[str, Any], tool_outputs: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        function_calls = [item for item in response.get("output", []) if item.get("type") == "function_call"]
-        return function_calls + tool_outputs
-
-    def _extract_text_from_response(self, response: Dict[str, Any]) -> str:
-        output_text = response.get("output_text")
-        if output_text:
-            return output_text
-
-        text_parts: List[str] = []
-        for item in response.get("output", []):
-            if item.get("type") != "message":
-                continue
-            for part in item.get("content", []):
-                if part.get("type") == "output_text":
-                    text_parts.append(part.get("text", ""))
-        return "".join(text_parts).strip()
-
     def get_sample_tool_calling_request(self) -> Dict[str, Any]:
-        """
-        Sample Responses API payload for JSON-schema tool calling.
-
-        Based on OpenAI's current function/tool calling flow for the Responses API:
-        https://platform.openai.com/docs/guides/function-calling
-        """
         return {
             "model": settings.OPENAI_CODEX_DEFAULT_MODEL,
             "input": "What is 12.5 plus 7.3? Use the add_numbers tool.",
@@ -429,20 +385,6 @@ class ChatGPTService:
         }
 
     def get_sample_tool_calling_followup(self) -> List[Dict[str, Any]]:
-        """
-        Sample follow-up input after your app executes the tool call.
-
-        If the model returns an output item like:
-        {
-          "type": "function_call",
-          "call_id": "call_123",
-          "name": "add_numbers",
-          "arguments": "{\"a\":12.5,\"b\":7.3}"
-        }
-
-        then your app executes the tool locally and sends the tool output back
-        with a `function_call_output` item tied to the same `call_id`.
-        """
         return [
             {
                 "type": "function_call_output",
@@ -459,46 +401,19 @@ class ChatGPTService:
         disable_history: bool = False,
         session_id: str = "default",
     ) -> ChatCompletionResponse:
-        auth = await self._load_auth()
-        access_token = await self.get_authenticated_client(auth)
-        account_id = self._extract_account_id(access_token)
-
-        user_content = self._prepare_user_content(prompt, file_path)
-        messages = self._load_history(continue_session, disable_history, session_id)
-
-        messages.append(ChatMessage(role="user", content=user_content))
-
-        input_messages = self._build_input_messages(messages)
-
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "OpenAI-Beta": "responses=experimental",
-        }
-        if account_id:
-            headers["Chatgpt-Account-Id"] = account_id
-
-        async with httpx.AsyncClient() as client:
-            current_input: List[Dict[str, Any]] = input_messages
-            tools = self._get_tools()
-
-            for _ in range(5):
-                response = await self._create_response(client, headers, current_input, tools=tools)
-                tool_outputs = await self._extract_tool_outputs(response)
-
-                if tool_outputs:
-                    current_input = self._build_tool_followup_input(response, tool_outputs)
-                    continue
-
-                full_content = self._extract_text_from_response(response)
-                if not full_content:
-                    return ChatCompletionResponse(content=[], error="AI Error: No content received from response.")
-
-                response_content = [ContentItem(type="text", text=full_content)]
-                messages.append(ChatMessage(role="assistant", content=response_content))
-                self._save_history(messages, disable_history, session_id)
-                return ChatCompletionResponse(content=response_content)
-
-            return ChatCompletionResponse(content=[], error="AI Error: Tool calling exceeded maximum iterations.")
+        attachments = ChatAgent.attachments_from_file(file_path) if file_path else None
+        try:
+            response = await self._agent.complete(
+                prompt=prompt,
+                session_id=session_id,
+                continue_session=continue_session,
+                disable_history=disable_history,
+                attachments=attachments,
+                extra_context={"session_id": session_id},
+            )
+            return ChatCompletionResponse(content=[ContentItem(type="text", text=response.text)])
+        except Exception as e:
+            return ChatCompletionResponse(content=[], error=str(e))
 
 
 chatgpt_service = ChatGPTService()
