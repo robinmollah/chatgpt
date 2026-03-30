@@ -44,6 +44,34 @@ class ChatAgent:
             input_messages.append({"role": msg.role, "content": content_items})
         return input_messages
 
+    def _build_chat_messages(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+        chat_messages: List[Dict[str, Any]] = []
+        for msg in messages:
+            if isinstance(msg.content, str):
+                chat_messages.append({"role": msg.role, "content": msg.content})
+                continue
+
+            text_parts = [item.text or "" for item in msg.content if item.type == "text" and item.text]
+            if not text_parts:
+                continue
+            chat_messages.append({"role": msg.role, "content": "\n".join(text_parts).strip()})
+        return chat_messages
+
+    @staticmethod
+    def _uses_chat_completions(api_url: str) -> bool:
+        return api_url.rstrip("/").endswith("/chat/completions")
+
+    def _build_chat_tool_schemas(self) -> List[Dict[str, Any]]:
+        tool_schemas: List[Dict[str, Any]] = []
+        for tool in self.tool_registry.list_schemas():
+            function_schema = {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["parameters"],
+            }
+            tool_schemas.append({"type": "function", "function": function_schema})
+        return tool_schemas
+
     def _sanitize_input_payload(self, input_payload: List[Dict[str, Any]] | str) -> List[Dict[str, Any]] | str:
         if not isinstance(input_payload, list):
             return input_payload
@@ -165,6 +193,75 @@ class ChatAgent:
                 completed_response["output_text"] = "".join(output_text_deltas)
             return completed_response
 
+    async def _create_chat_completions_response(
+        self,
+        client: httpx.AsyncClient,
+        headers: Dict[str, str],
+        messages: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "stream": False,
+        }
+
+        if self.config.instructions:
+            payload["messages"] = [{"role": "system", "content": self.config.instructions}, *messages]
+
+        tool_schemas = self._build_chat_tool_schemas()
+        if tool_schemas:
+            payload["tools"] = tool_schemas
+            payload["tool_choice"] = "auto"
+
+        response = await client.post(
+            self.config.api_url,
+            headers=headers,
+            json=payload,
+            timeout=self.config.timeout_seconds,
+        )
+        if response.status_code != 200:
+            raise ValueError(f"AI Error: {response.text}")
+
+        data = response.json()
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        tool_calls = message.get("tool_calls") or []
+
+        if tool_calls:
+            output = []
+            for call in tool_calls:
+                function_data = call.get("function") or {}
+                output.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.get("id"),
+                        "name": function_data.get("name"),
+                        "arguments": function_data.get("arguments", "{}"),
+                        "reasoning_content": message.get("reasoning_content"),
+                    }
+                )
+            return {"output": output}
+
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") in {"text", "output_text"}
+            )
+        else:
+            text = content or ""
+
+        return {
+            "output_text": text,
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": text}],
+                }
+            ],
+        }
+
     @staticmethod
     def _extract_text_from_response(response: Dict[str, Any]) -> str:
         output_text = response.get("output_text")
@@ -205,6 +302,69 @@ class ChatAgent:
                 headers["Chatgpt-Account-Id"] = account_id
 
         async with httpx.AsyncClient() as client:
+            if self._uses_chat_completions(self.config.api_url):
+                chat_messages = self._build_chat_messages(messages)
+                tool_calls: List[Dict[str, Any]] = []
+                context = ToolContext(session_id=session_id, extra_context=extra_context or {})
+
+                for _ in range(self.config.max_tool_rounds):
+                    response = await self._create_chat_completions_response(client, headers, chat_messages)
+                    function_calls = [item for item in response.get("output", []) if item.get("type") == "function_call"]
+                    if function_calls:
+                        assistant_tool_calls: List[Dict[str, Any]] = []
+                        reasoning_content = function_calls[0].get("reasoning_content")
+                        for call in function_calls:
+                            args = json.loads(call.get("arguments", "{}"))
+                            result = await self.tool_registry.execute(call["name"], args, context)
+                            tool_calls.append({"name": call["name"], "arguments": args, "result": result})
+                            assistant_tool_calls.append(
+                                {
+                                    "id": call["call_id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": call["name"],
+                                        "arguments": call.get("arguments", "{}"),
+                                    },
+                                }
+                            )
+                        assistant_message: Dict[str, Any] = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": assistant_tool_calls,
+                        }
+                        if reasoning_content:
+                            assistant_message["reasoning_content"] = reasoning_content
+                        chat_messages.append(assistant_message)
+
+                        for call in function_calls:
+                            args = json.loads(call.get("arguments", "{}"))
+                            result = next(
+                                tool_call["result"]
+                                for tool_call in reversed(tool_calls)
+                                if tool_call["name"] == call["name"] and tool_call["arguments"] == args
+                            )
+                            chat_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call["call_id"],
+                                    "name": call["name"],
+                                    "content": json.dumps({"result": result}),
+                                }
+                            )
+                        continue
+
+                    text = self._extract_text_from_response(response)
+                    if not text:
+                        raise ValueError("AI Error: No content received from response.")
+
+                    messages.append(ChatMessage(role="assistant", content=[ChatContentItem(type="text", text=text)]))
+                    if not disable_history:
+                        await self.session_store.save(session_id, messages)
+
+                    return AgentResponse(text=text, tool_calls=tool_calls, raw_response=response)
+
+                raise ValueError("AI Error: Tool calling exceeded maximum iterations.")
+
             current_input: List[Dict[str, Any]] = self._build_input_messages(messages)
             tool_calls: List[Dict[str, Any]] = []
 
